@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
       - run: python3 scripts/test-notarization.py
-      - run: mise run check
+      - run: mise run gate
       - run: test -s coverage.out
       - run: git diff --exit-code
       - run: bash scripts/test-codecov-keyring.sh

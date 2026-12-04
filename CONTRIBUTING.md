@@ -15,8 +15,8 @@ Requires Go 1.26.4 or later.
 ## Development
 
 ```bash
-# Run all gates: fmt, build, test, lint, conventions
-mise run check
+# Run all gates: fmt, build, test, lint, workflow lint, conventions
+mise run gate
 
 # Individual tasks
 mise run build
@@ -72,7 +72,7 @@ The fake Zenodo server (`internal/testutil/`) provides a complete mock for integ
 1. Fork the repository
 2. Create a feature branch
 3. Write tests for new functionality
-4. Ensure `mise run check` passes
+4. Ensure `mise run gate` passes
 5. Submit a pull request
 
 ## License
