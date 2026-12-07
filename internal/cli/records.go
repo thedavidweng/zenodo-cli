@@ -18,6 +18,27 @@ var recordsCmd = &cobra.Command{
 	Long:  "Create, list, view, publish, and manage Zenodo deposit records.",
 }
 
+func renderRecordHits(ctx *CmdContext, hits zenodo.HitsList, totalSuffix string) error {
+	return ctx.R.Render(ctx.Meta, hits, func() {
+		for i := range hits.Hits {
+			rec := &hits.Hits[i]
+			ctx.R.Human("[%s] %s (%s)\n", rec.ID, rec.Metadata.Title, rec.Status)
+		}
+		ctx.R.Human("\nTotal: %d%s\n", hits.Total, totalSuffix)
+	})
+}
+
+func runGatedAction(ctx *CmdContext, tier RiskTier, plan Plan, fn func() error) error {
+	proceed, err := ctx.Gate.Allow(tier, plan)
+	if err != nil {
+		return err
+	}
+	if !proceed {
+		return nil
+	}
+	return fn()
+}
+
 var recordsListCmd = &cobra.Command{
 	Use:     "list",
 	Short:   "List your records",
@@ -28,12 +49,7 @@ var recordsListCmd = &cobra.Command{
 		if err != nil {
 			return ctx.R.Failure(ctx.Meta, apiError(err))
 		}
-		return ctx.R.Render(ctx.Meta, resp.Hits, func() {
-			for _, rec := range resp.Hits.Hits {
-				ctx.R.Human("[%s] %s (%s)\n", rec.ID, rec.Metadata.Title, rec.Status)
-			}
-			ctx.R.Human("\nTotal: %d\n", resp.Hits.Total)
-		})
+		return renderRecordHits(ctx, resp.Hits, "")
 	}),
 }
 
@@ -52,47 +68,41 @@ use "records publish" to make it public.`,
 		title, _ := ctx.Cmd.Flags().GetString("title")
 		metadataFile, _ := ctx.Cmd.Flags().GetString("metadata")
 
-		proceed, err := ctx.Gate.Allow(RiskMediumWrite, Plan{
+		return runGatedAction(ctx, RiskMediumWrite, Plan{
 			Action:    "create_record",
 			HumanMsg:  "Would create draft record (title=%q, metadata=%s)\n",
 			HumanArgs: []any{title, metadataFile},
-		})
-		if err != nil {
-			return err
-		}
-		if !proceed {
-			return nil
-		}
+		}, func() error {
+			description, _ := ctx.Cmd.Flags().GetString("description")
 
-		description, _ := ctx.Cmd.Flags().GetString("description")
+			var meta any
+			if metadataFile != "" {
+				data, err := os.ReadFile(metadataFile)
+				if err != nil {
+					return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrFilesystem, "reading metadata file: %v", err))
+				}
+				if err := json.Unmarshal(data, &meta); err != nil {
+					return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrValidationFailed, "parsing metadata JSON: %v", err))
+				}
+			} else {
+				if title == "" {
+					return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrValidationFailed, "title is required (use --title or --metadata)"))
+				}
+				meta = zenodo.RecordMetadata{
+					Title:           title,
+					Description:     description,
+					PublicationDate: time.Now().Format("2006-01-02"),
+					ResourceType:    zenodo.ResourceType{Type: "dataset"},
+				}
+			}
 
-		var meta any
-		if metadataFile != "" {
-			data, err := os.ReadFile(metadataFile)
+			rec, err := ctx.Client.CreateRecord(ctx.Cmd.Context(), meta)
 			if err != nil {
-				return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrFilesystem, "reading metadata file: %v", err))
+				return ctx.R.Failure(ctx.Meta, apiError(err))
 			}
-			if err := json.Unmarshal(data, &meta); err != nil {
-				return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrValidationFailed, "parsing metadata JSON: %v", err))
-			}
-		} else {
-			if title == "" {
-				return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrValidationFailed, "title is required (use --title or --metadata)"))
-			}
-			meta = zenodo.RecordMetadata{
-				Title:           title,
-				Description:     description,
-				PublicationDate: time.Now().Format("2006-01-02"),
-				ResourceType:    zenodo.ResourceType{Type: "dataset"},
-			}
-		}
-
-		rec, err := ctx.Client.CreateRecord(ctx.Cmd.Context(), meta)
-		if err != nil {
-			return ctx.R.Failure(ctx.Meta, apiError(err))
-		}
-		return ctx.R.Render(ctx.Meta, rec, func() {
-			ctx.R.Human("Created draft %s: %s\n", rec.ID, rec.Metadata.Title)
+			return ctx.R.Render(ctx.Meta, rec, func() {
+				ctx.R.Human("Created draft %s: %s\n", rec.ID, rec.Metadata.Title)
+			})
 		})
 	}),
 }
@@ -136,23 +146,18 @@ Requires --confirm because this operation is irreversible.`,
 	Args:    cobra.ExactArgs(1),
 	RunE: withAuth("records.delete", func(ctx *CmdContext) error {
 		id := ctx.Args[0]
-		proceed, err := ctx.Gate.Allow(RiskHighWrite, Plan{
+		return runGatedAction(ctx, RiskHighWrite, Plan{
 			Action:    "delete_draft",
 			HumanMsg:  "Would delete draft %s\n",
 			HumanArgs: []any{id},
 			Data:      map[string]any{"id": id},
-		})
-		if err != nil {
-			return err
-		}
-		if !proceed {
-			return nil
-		}
-		if err := ctx.Client.DeleteDraft(ctx.Cmd.Context(), id); err != nil {
-			return ctx.R.Failure(ctx.Meta, apiError(err))
-		}
-		return ctx.R.Render(ctx.Meta, map[string]any{"deleted": id}, func() {
-			ctx.R.Human("Deleted draft %s\n", id)
+		}, func() error {
+			if err := ctx.Client.DeleteDraft(ctx.Cmd.Context(), id); err != nil {
+				return ctx.R.Failure(ctx.Meta, apiError(err))
+			}
+			return ctx.R.Render(ctx.Meta, map[string]any{"deleted": id}, func() {
+				ctx.R.Human("Deleted draft %s\n", id)
+			})
 		})
 	}),
 }
@@ -167,24 +172,19 @@ This is irreversible. Once published, a record cannot be unpublished or deleted.
 	Args:    cobra.ExactArgs(1),
 	RunE: withAuth("records.publish", func(ctx *CmdContext) error {
 		id := ctx.Args[0]
-		proceed, err := ctx.Gate.Allow(RiskHighWrite, Plan{
+		return runGatedAction(ctx, RiskHighWrite, Plan{
 			Action:    "publish_draft",
 			HumanMsg:  "Would publish draft %s (irreversible)\n",
 			HumanArgs: []any{id},
 			Data:      map[string]any{"id": id},
-		})
-		if err != nil {
-			return err
-		}
-		if !proceed {
-			return nil
-		}
-		rec, err := ctx.Client.PublishDraft(ctx.Cmd.Context(), id)
-		if err != nil {
-			return ctx.R.Failure(ctx.Meta, apiError(err))
-		}
-		return ctx.R.Render(ctx.Meta, rec, func() {
-			ctx.R.Human("Published %s: %s\n", rec.ID, rec.Metadata.Title)
+		}, func() error {
+			rec, err := ctx.Client.PublishDraft(ctx.Cmd.Context(), id)
+			if err != nil {
+				return ctx.R.Failure(ctx.Meta, apiError(err))
+			}
+			return ctx.R.Render(ctx.Meta, rec, func() {
+				ctx.R.Human("Published %s: %s\n", rec.ID, rec.Metadata.Title)
+			})
 		})
 	}),
 }
@@ -200,24 +200,19 @@ modify it and publish it as a new version.`,
 	Args:    cobra.ExactArgs(1),
 	RunE: withAuth("records.new-version", func(ctx *CmdContext) error {
 		id := ctx.Args[0]
-		proceed, err := ctx.Gate.Allow(RiskMediumWrite, Plan{
+		return runGatedAction(ctx, RiskMediumWrite, Plan{
 			Action:    "new_version",
 			HumanMsg:  "Would create new version draft from %s\n",
 			HumanArgs: []any{id},
 			Data:      map[string]any{"id": id},
-		})
-		if err != nil {
-			return err
-		}
-		if !proceed {
-			return nil
-		}
-		rec, err := ctx.Client.NewVersion(ctx.Cmd.Context(), id)
-		if err != nil {
-			return ctx.R.Failure(ctx.Meta, apiError(err))
-		}
-		return ctx.R.Render(ctx.Meta, rec, func() {
-			ctx.R.Human("Created new version %s (from %s)\n", rec.ID, id)
+		}, func() error {
+			rec, err := ctx.Client.NewVersion(ctx.Cmd.Context(), id)
+			if err != nil {
+				return ctx.R.Failure(ctx.Meta, apiError(err))
+			}
+			return ctx.R.Render(ctx.Meta, rec, func() {
+				ctx.R.Human("Created new version %s (from %s)\n", rec.ID, id)
+			})
 		})
 	}),
 }
@@ -235,12 +230,7 @@ var recordsVersionsCmd = &cobra.Command{
 		if err != nil {
 			return ctx.R.Failure(ctx.Meta, apiError(err))
 		}
-		return ctx.R.Render(ctx.Meta, resp.Hits, func() {
-			for _, rec := range resp.Hits.Hits {
-				ctx.R.Human("[%s] %s (%s)\n", rec.ID, rec.Metadata.Title, rec.Status)
-			}
-			ctx.R.Human("\nTotal: %d versions\n", resp.Hits.Total)
-		})
+		return renderRecordHits(ctx, resp.Hits, " versions")
 	}),
 }
 
@@ -254,24 +244,19 @@ The reserved DOI can be cited immediately, even before the record is published.`
 	Args:    cobra.ExactArgs(1),
 	RunE: withAuth("records.reserve-doi", func(ctx *CmdContext) error {
 		id := ctx.Args[0]
-		proceed, err := ctx.Gate.Allow(RiskMediumWrite, Plan{
+		return runGatedAction(ctx, RiskMediumWrite, Plan{
 			Action:    "reserve_doi",
 			HumanMsg:  "Would reserve DOI for %s\n",
 			HumanArgs: []any{id},
 			Data:      map[string]any{"id": id},
-		})
-		if err != nil {
-			return err
-		}
-		if !proceed {
-			return nil
-		}
-		rec, err := ctx.Client.ReserveDOI(ctx.Cmd.Context(), id)
-		if err != nil {
-			return ctx.R.Failure(ctx.Meta, apiError(err))
-		}
-		return ctx.R.Render(ctx.Meta, rec, func() {
-			ctx.R.Human("Reserved DOI for %s\n", rec.ID)
+		}, func() error {
+			rec, err := ctx.Client.ReserveDOI(ctx.Cmd.Context(), id)
+			if err != nil {
+				return ctx.R.Failure(ctx.Meta, apiError(err))
+			}
+			return ctx.R.Render(ctx.Meta, rec, func() {
+				ctx.R.Human("Reserved DOI for %s\n", rec.ID)
+			})
 		})
 	}),
 }
@@ -291,26 +276,21 @@ Use --community to specify the community identifier.`,
 			return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrValidationFailed, "--community is required"))
 		}
 		id := ctx.Args[0]
-		proceed, err := ctx.Gate.Allow(RiskHighWrite, Plan{
+		return runGatedAction(ctx, RiskHighWrite, Plan{
 			Action:    "submit_to_community",
 			HumanMsg:  "Would submit %s to community %s\n",
 			HumanArgs: []any{id, community},
 			Data:      map[string]any{"id": id, "community": community},
-		})
-		if err != nil {
-			return err
-		}
-		if !proceed {
-			return nil
-		}
-		if err := ctx.Client.SubmitToCommunity(ctx.Cmd.Context(), id, community); err != nil {
-			return ctx.R.Failure(ctx.Meta, apiError(err))
-		}
-		return ctx.R.Render(ctx.Meta, map[string]any{
-			"id":        id,
-			"community": community,
-		}, func() {
-			ctx.R.Human("Submitted %s to community %s for review\n", id, community)
+		}, func() error {
+			if err := ctx.Client.SubmitToCommunity(ctx.Cmd.Context(), id, community); err != nil {
+				return ctx.R.Failure(ctx.Meta, apiError(err))
+			}
+			return ctx.R.Render(ctx.Meta, map[string]any{
+				"id":        id,
+				"community": community,
+			}, func() {
+				ctx.R.Human("Submitted %s to community %s for review\n", id, community)
+			})
 		})
 	}),
 }
@@ -334,12 +314,7 @@ requests related to a specific record.`,
 		if err != nil {
 			return ctx.R.Failure(ctx.Meta, apiError(err))
 		}
-		return ctx.R.Render(ctx.Meta, resp.Hits, func() {
-			for _, rec := range resp.Hits.Hits {
-				ctx.R.Human("[%s] %s (%s)\n", rec.ID, rec.Metadata.Title, rec.Status)
-			}
-			ctx.R.Human("\nTotal: %d\n", resp.Hits.Total)
-		})
+		return renderRecordHits(ctx, resp.Hits, "")
 	}),
 }
 
