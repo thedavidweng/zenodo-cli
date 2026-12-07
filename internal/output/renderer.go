@@ -36,12 +36,13 @@ func (r *Renderer) Success(metaInput RuntimeMetaInput, data any, warnings []stri
 }
 
 func (r *Renderer) Failure(metaInput RuntimeMetaInput, errBody model.ErrorBody) error {
+	cmdErr := &model.CommandError{
+		Code:    errBody.Code,
+		Message: errBody.Message,
+	}
 	if !r.JSON {
 		_, _ = fmt.Fprintf(r.Err, "Error [%s]: %s\n", errBody.Code, errBody.Message)
-		return &model.CommandError{
-			Code:    errBody.Code,
-			Message: errBody.Message,
-		}
+		return cmdErr
 	}
 	env := model.Envelope{
 		OK:    false,
@@ -49,17 +50,15 @@ func (r *Renderer) Failure(metaInput RuntimeMetaInput, errBody model.ErrorBody) 
 		Meta:  r.buildMeta(metaInput, nil),
 	}
 	_ = r.writeJSON(&env)
-	return &model.CommandError{
-		Code:    errBody.Code,
-		Message: errBody.Message,
-	}
+	return cmdErr
 }
 
 func (r *Renderer) Human(format string, args ...any) {
 	if r.Quiet {
 		return
 	}
-	_, _ = fmt.Fprintf(r.Out, format+"\n", args...)
+	_, _ = fmt.Fprintf(r.Out, format, args...)
+	_, _ = io.WriteString(r.Out, "\n")
 }
 
 // Render emits a JSON success envelope or calls human, depending on mode.
@@ -105,7 +104,7 @@ func (r *Renderer) writeJSON(env *model.Envelope) error {
 		if warnings == nil {
 			warnings = []string{}
 		}
-		raw = fullEnvelope{
+		raw = &fullEnvelope{
 			OK:    env.OK,
 			Data:  env.Data,
 			Error: env.Error,
@@ -120,16 +119,9 @@ func (r *Renderer) writeJSON(env *model.Envelope) error {
 		}
 	}
 
-	var b []byte
-	var err error
+	enc := json.NewEncoder(r.Out)
 	if r.Pretty {
-		b, err = json.MarshalIndent(raw, "", "  ")
-	} else {
-		b, err = json.Marshal(raw)
+		enc.SetIndent("", "  ")
 	}
-	if err != nil {
-		return err
-	}
-	_, err = r.Out.Write(append(b, '\n'))
-	return err
+	return enc.Encode(raw)
 }

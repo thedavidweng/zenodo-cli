@@ -31,9 +31,13 @@ func CategoryForCode(code string) string {
 	}
 }
 
-var retryableCodes = map[string]bool{
-	model.ErrNetwork:   true,
-	model.ErrZenodoAPI: true,
+func isRetryableCode(code string) bool {
+	switch code {
+	case model.ErrNetwork, model.ErrZenodoAPI:
+		return true
+	default:
+		return false
+	}
 }
 
 func Errorf(code, format string, args ...any) model.ErrorBody {
@@ -41,7 +45,7 @@ func Errorf(code, format string, args ...any) model.ErrorBody {
 		Code:      code,
 		Message:   fmt.Sprintf(format, args...),
 		Category:  CategoryForCode(code),
-		Retryable: retryableCodes[code],
+		Retryable: isRetryableCode(code),
 	}
 }
 
@@ -50,7 +54,7 @@ func ErrorWithDetails(code, message string, details map[string]any) model.ErrorB
 		Code:      code,
 		Message:   message,
 		Category:  CategoryForCode(code),
-		Retryable: retryableCodes[code],
+		Retryable: isRetryableCode(code),
 		Details:   details,
 	}
 }
