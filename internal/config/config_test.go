@@ -320,3 +320,25 @@ func TestLoadNilProfilesInit(t *testing.T) {
 		t.Errorf("expected empty profiles map, got %d entries", len(cfg.Profiles))
 	}
 }
+
+func TestSaveDefaultsEmptyCurrentProfile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := Save(path, &Config{Profiles: map[string]*Profile{"default": {}}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CurrentProfile != "default" {
+		t.Errorf("current_profile = %q, want default", cfg.CurrentProfile)
+	}
+}
+
+func TestGetProfileEmptyFallsBackToDefault(t *testing.T) {
+	cfg := &Config{Profiles: map[string]*Profile{"default": {Token: "t"}}}
+	p, err := cfg.GetProfile("")
+	if err != nil || p.Token != "t" {
+		t.Fatalf("GetProfile(\"\") = %v, %v", p, err)
+	}
+}

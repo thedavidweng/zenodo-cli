@@ -9,6 +9,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const DefaultProfile = "default"
+
 type Config struct {
 	CurrentProfile string              `yaml:"current_profile"`
 	Profiles       map[string]*Profile `yaml:"profiles"`
@@ -40,6 +42,9 @@ func Save(path string, cfg *Config) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
+	}
+	if cfg.CurrentProfile == "" {
+		cfg.CurrentProfile = DefaultProfile
 	}
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
@@ -79,7 +84,7 @@ func LoadOrCreate(path string) (*Config, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	cfg = &Config{Profiles: map[string]*Profile{}}
+	cfg = &Config{CurrentProfile: DefaultProfile, Profiles: map[string]*Profile{}}
 	if err := Save(path, cfg); err != nil {
 		return nil, err
 	}
@@ -89,6 +94,9 @@ func LoadOrCreate(path string) (*Config, error) {
 func (c *Config) GetProfile(name string) (*Profile, error) {
 	if name == "" {
 		name = c.CurrentProfile
+	}
+	if name == "" {
+		name = DefaultProfile
 	}
 	p, ok := c.Profiles[name]
 	if !ok {
