@@ -66,11 +66,10 @@ The installer detects Homebrew automatically and uses it when available (recomme
 <details>
 <summary>Other installation methods</summary>
 
-**Homebrew Cask (macOS/Linux):**
+**Homebrew (macOS/Linux, including Linuxbrew):**
 
 ```shell
-brew tap thedavidweng/tap
-brew install --cask zenodo
+brew install thedavidweng/tap/zenodo
 ```
 
 **Go:**
@@ -111,8 +110,8 @@ zenodo records publish RECORD_ID --confirm
 ### Uninstall
 
 ```shell
-# Homebrew Cask
-brew uninstall --cask zenodo
+# Homebrew
+brew uninstall zenodo
 
 # install.sh
 curl -fsSL https://raw.githubusercontent.com/thedavidweng/zenodo-cli/main/install.sh | sh -s uninstall

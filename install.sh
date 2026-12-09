@@ -6,7 +6,7 @@ set -eu
 
 REPO="thedavidweng/zenodo-cli"
 BINARY="zenodo"
-CASK="zenodo"
+FORMULA="thedavidweng/tap/zenodo"
 
 step()  { printf '==> %s\n' "$1"; }
 die()   { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
@@ -58,9 +58,9 @@ has_brew() {
 }
 
 install_via_brew() {
-  step "Installing via Homebrew Cask (thedavidweng/tap)"
+  step "Installing via Homebrew (thedavidweng/tap)"
   brew tap "thedavidweng/tap" 2>/dev/null || true
-  brew install --cask "$CASK"
+  brew install "$FORMULA"
 }
 
 install_binary() {
@@ -107,7 +107,7 @@ install_binary() {
 # --- Uninstall helper ---
 uninstall_brew() {
   step "Uninstalling Homebrew-managed zenodo-cli"
-  brew uninstall --cask "$CASK" 2>/dev/null || true
+  brew uninstall "$BINARY" 2>/dev/null || brew uninstall --cask "$BINARY" 2>/dev/null || true
   brew untap "thedavidweng/tap" 2>/dev/null || true
 }
 
@@ -122,11 +122,8 @@ uninstall_binary() {
 # --- Main ---
 case "${1:-}" in
   uninstall)
-    if has_brew && brew list --cask "$CASK" >/dev/null 2>&1; then
+    if has_brew && { brew list --formula "$BINARY" >/dev/null 2>&1 || brew list --cask "$BINARY" >/dev/null 2>&1; }; then
       uninstall_brew
-    elif has_brew && brew list --formula "$BINARY" >/dev/null 2>&1; then
-      step "Uninstalling legacy Homebrew formula for zenodo-cli"
-      brew uninstall --formula "$BINARY"
     else
       uninstall_binary
     fi
@@ -137,7 +134,7 @@ case "${1:-}" in
     cat <<EOF
 Usage: install.sh [uninstall]
 
-Installs zenodo-cli. Prefers Homebrew Cask if available, otherwise
+Installs zenodo-cli. Prefers Homebrew if available, otherwise
 downloads the binary to ~/.local/bin.
 
 Environment:
