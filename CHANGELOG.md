@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.0](https://github.com/thedavidweng/zenodo-cli/compare/v0.3.5...v0.4.0) (2026-12-09)
+
+
+### Features
+
+* **api:** RDM media types, draft legacy-body guard, api delete ([#69](https://github.com/thedavidweng/zenodo-cli/issues/69)) ([21f3eb5](https://github.com/thedavidweng/zenodo-cli/commit/21f3eb5c6d5003985e9094236fdb24dbe2d9b4ab))
+
+
+### Bug Fixes
+
+* **config:** write current_profile default instead of empty string ([#67](https://github.com/thedavidweng/zenodo-cli/issues/67)) ([6812882](https://github.com/thedavidweng/zenodo-cli/commit/6812882991915078ae5e91d1870244bb460966e7))
+* **gate:** --dry-run no longer requires --confirm ([#68](https://github.com/thedavidweng/zenodo-cli/issues/68)) ([a7cef08](https://github.com/thedavidweng/zenodo-cli/commit/a7cef08becd64904a3bb0d88e9f7a228e7c18b5d))
+* **install:** install the Homebrew formula instead of a nonexistent cask ([#66](https://github.com/thedavidweng/zenodo-cli/issues/66)) ([86ba8e6](https://github.com/thedavidweng/zenodo-cli/commit/86ba8e6d21aec61c944ed50425de58be28713447))
+
+
+### Refactoring
+
+* **cli:** deduplicate gated actions and list rendering in records.go ([#63](https://github.com/thedavidweng/zenodo-cli/issues/63)) ([fcd84b3](https://github.com/thedavidweng/zenodo-cli/commit/fcd84b348638b07f9483bfbd9bc35be6b5d4e8f7))
+
 ## [0.3.5](https://github.com/thedavidweng/zenodo-cli/compare/v0.3.4...v0.3.5) (2026-12-04)
 
 
