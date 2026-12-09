@@ -7,7 +7,7 @@ Three gates layer on top of each other:
 | Gate | Effect |
 |------|--------|
 | `--read-only` | blocks every mutation, exit code 6 |
-| `--dry-run` | prints the plan, performs nothing |
+| `--dry-run` | prints the plan, performs nothing; no `--confirm` needed |
 | `--confirm` | required for irreversible operations (`records publish`, `records delete`) |
 
 All outputs in this guide were captured from real runs.

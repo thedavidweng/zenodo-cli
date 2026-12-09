@@ -33,14 +33,14 @@ func newGate(app *AppContext, r *output.Renderer, meta output.RuntimeMetaInput) 
 }
 
 // Allow returns (true, nil) when the command may proceed.
-// Returns (false, err) when blocked by --read-only or missing --confirm.
+// Returns (false, err) when blocked by --read-only or missing --confirm (--dry-run needs no --confirm).
 // Returns (false, nil) when --dry-run is set; the plan has been rendered.
 func (g *Gate) Allow(tier RiskTier, plan Plan) (bool, error) {
 	if tier >= RiskMediumWrite {
 		if g.app.ReadOnly {
 			return false, g.r.Failure(g.meta, output.Errorf(model.ErrReadOnlyViolation, "--read-only blocks this mutation"))
 		}
-		if tier == RiskHighWrite && !g.app.Confirm {
+		if tier == RiskHighWrite && !g.app.Confirm && !g.app.DryRun {
 			return false, g.r.Failure(g.meta, output.Errorf(model.ErrConfirmationRequired, "use --confirm to proceed"))
 		}
 	}

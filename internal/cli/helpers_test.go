@@ -257,3 +257,29 @@ func TestWithAuthGetClientError(t *testing.T) {
 		t.Error("expected error when getClient fails")
 	}
 }
+
+func TestGateAllowDryRunNeedsNoConfirm(t *testing.T) {
+	var out bytes.Buffer
+	r := output.Renderer{Out: &out, Err: &out}
+	app := &AppContext{DryRun: true}
+	g := newGate(app, &r, output.RuntimeMetaInput{Command: "test"})
+
+	proceed, err := g.Allow(RiskHighWrite, Plan{HumanMsg: "Would do %s\n", HumanArgs: []any{"x"}})
+	if err != nil {
+		t.Fatalf("dry-run without --confirm should not error: %v", err)
+	}
+	if proceed {
+		t.Error("dry-run should not proceed")
+	}
+}
+
+func TestGateAllowReadOnlyStillBlocksDryRun(t *testing.T) {
+	var out bytes.Buffer
+	r := output.Renderer{Out: &out, Err: &out}
+	app := &AppContext{DryRun: true, ReadOnly: true}
+	g := newGate(app, &r, output.RuntimeMetaInput{Command: "test"})
+
+	if _, err := g.Allow(RiskHighWrite, Plan{HumanMsg: "x\n"}); err == nil {
+		t.Error("--read-only should still block")
+	}
+}
