@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -237,5 +238,72 @@ func TestPrintJSON(t *testing.T) {
 	}
 	if !strings.HasSuffix(output, "\n") {
 		t.Error("output should end with newline")
+	}
+}
+
+func TestApiPutRejectsLegacyBodyOnDraft(t *testing.T) {
+	_, cfgPath := setupFakeZenodoTest(t)
+
+	_, err := runCmd(t, cfgPath, apiSubcmd("put"), []string{"/api/records/1/draft"}, map[string]bool{"confirm": true}, map[string]string{
+		"data": `{"metadata":{"title":"x","creators":[{"name":"Doe, Jane"}]}}`,
+	})
+	if err == nil || !strings.Contains(err.Error(), "legacy") {
+		t.Fatalf("expected legacy-schema rejection, got %v", err)
+	}
+}
+
+func TestApiPutAllowsLegacyLookingBodyWithExplicitContentType(t *testing.T) {
+	fz, cfgPath := setupFakeZenodoTest(t)
+	client := newTestClient(fz)
+	rec, err := client.CreateRecord(context.Background(), zenodo.RecordMetadata{
+		Title: "T", Description: "d", PublicationDate: "2026-01-01",
+		ResourceType: zenodo.ResourceType{Type: "dataset"},
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	_, err = runCmd(t, cfgPath, apiSubcmd("put"), []string{"/api/records/" + rec.ID + "/draft"}, map[string]bool{"confirm": true}, map[string]string{
+		"data":         `{"metadata":{"title":"x","creators":[{"name":"Doe, Jane"}]}}`,
+		"content-type": rdmMediaType,
+	})
+	if err != nil && strings.Contains(err.Error(), "legacy") {
+		t.Fatalf("explicit --content-type should bypass the legacy guard: %v", err)
+	}
+}
+
+func TestLooksLegacy(t *testing.T) {
+	cases := map[string]bool{
+		`{"metadata":{"upload_type":"dataset"}}`:                                true,
+		`{"metadata":{"creators":[{"name":"A"}]}}`:                              true,
+		`{"metadata":{"creators":[{"person_or_org":{"name":"A"}}]}}`:            false,
+		`{"metadata":{"title":"only title"}}`:                                   false,
+		`{"metadata":{"creators":[{"name":"A","person_or_org":{"name":"A"}}]}}`: false,
+	}
+	for in, want := range cases {
+		var v any
+		if err := json.Unmarshal([]byte(in), &v); err != nil {
+			t.Fatal(err)
+		}
+		if got := looksLegacy(v); got != want {
+			t.Errorf("looksLegacy(%s) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestApiDeleteDryRun(t *testing.T) {
+	_, cfgPath := setupFakeZenodoTest(t)
+	out, err := runCmd(t, cfgPath, apiSubcmd("delete"), []string{"/api/records/1/draft"}, map[string]bool{"dry-run": true, "confirm": true}, nil)
+	if err != nil {
+		t.Fatalf("dry-run: %v", err)
+	}
+	if !strings.Contains(out, "Would DELETE") {
+		t.Errorf("expected 'Would DELETE': %s", out)
+	}
+}
+
+func TestApiDeleteRequiresConfirm(t *testing.T) {
+	_, cfgPath := setupFakeZenodoTest(t)
+	if _, err := runCmd(t, cfgPath, apiSubcmd("delete"), []string{"/api/records/1/draft"}, nil, nil); err == nil {
+		t.Error("expected CONFIRMATION_REQUIRED without --confirm")
 	}
 }

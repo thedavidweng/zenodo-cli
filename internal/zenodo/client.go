@@ -295,12 +295,25 @@ func (c *Client) downloadFile(ctx context.Context, id, destdir, key string) erro
 
 // Do is the public wrapper used by the api command.
 func (c *Client) Do(ctx context.Context, method, path string, body, result any) error {
-	return c.do(ctx, method, EnsureLeadingSlash(path), body, result)
+	return c.doMedia(ctx, method, EnsureLeadingSlash(path), "", "", body, result)
+}
+
+// DoWithMedia is Do with Accept/Content-Type overrides (empty keeps application/json),
+// e.g. application/vnd.inveniordm.v1+json for the InvenioRDM schema.
+func (c *Client) DoWithMedia(ctx context.Context, method, path, accept, contentType string, body, result any) error {
+	return c.doMedia(ctx, method, EnsureLeadingSlash(path), accept, contentType, body, result)
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, result any) error {
+	return c.doMedia(ctx, method, path, "", "", body, result)
+}
+
+func (c *Client) doMedia(ctx context.Context, method, path, accept, contentType string, body, result any) error {
+	if contentType == "" {
+		contentType = "application/json"
+	}
 	if body == nil {
-		return c.doRequest(ctx, method, path, nil, "application/json", -1, result)
+		return c.doRequestAccept(ctx, method, path, nil, contentType, accept, -1, result)
 	}
 	bodyBytes, err := json.Marshal(body)
 	if err != nil {
@@ -309,7 +322,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, result any) 
 	openBody := func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(bodyBytes)), nil
 	}
-	return c.doRequest(ctx, method, path, openBody, "application/json", int64(len(bodyBytes)), result)
+	return c.doRequestAccept(ctx, method, path, openBody, contentType, accept, int64(len(bodyBytes)), result)
 }
 
 // doRequest calls openBody, when non-nil, once per attempt so a body reader closed
@@ -319,6 +332,10 @@ func (c *Client) do(ctx context.Context, method, path string, body, result any) 
 // endpoints (e.g. file upload init fails with "_schema: No files to upload"),
 // so callers pass the real length whenever it is known.
 func (c *Client) doRequest(ctx context.Context, method, path string, openBody func() (io.ReadCloser, error), contentType string, contentLength int64, result any) error {
+	return c.doRequestAccept(ctx, method, path, openBody, contentType, "", contentLength, result)
+}
+
+func (c *Client) doRequestAccept(ctx context.Context, method, path string, openBody func() (io.ReadCloser, error), contentType, accept string, contentLength int64, result any) error {
 	var lastErr error
 	for attempt := 0; attempt <= c.Retries; attempt++ {
 		if attempt > 0 {
@@ -347,6 +364,9 @@ func (c *Client) doRequest(ctx context.Context, method, path string, openBody fu
 			return fmt.Errorf("create request: %w", err)
 		}
 		c.setAuthHeaders(req, contentType)
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
 		if reqBody != nil {
 			req.ContentLength = contentLength
 		}

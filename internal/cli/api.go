@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -30,9 +31,10 @@ var apiGetCmd = &cobra.Command{
 	Args: cobra.ExactArgs(1),
 	RunE: withAuth("api.get", func(ctx *CmdContext) error {
 		path := zenodo.EnsureLeadingSlash(ctx.Args[0])
+		accept, contentType := mediaTypes(ctx)
 
 		var result any
-		err := ctx.Client.Do(ctx.Cmd.Context(), "GET", path, nil, &result)
+		err := ctx.Client.DoWithMedia(ctx.Cmd.Context(), "GET", path, accept, contentType, nil, &result)
 		if err != nil {
 			return ctx.R.Failure(ctx.Meta, apiError(err))
 		}
@@ -45,9 +47,40 @@ var apiGetCmd = &cobra.Command{
 }
 
 var (
-	apiPostCmd = newApiWriteCmd("POST")
-	apiPutCmd  = newApiWriteCmd("PUT")
+	apiPostCmd   = newApiWriteCmd("POST")
+	apiPutCmd    = newApiWriteCmd("PUT")
+	apiDeleteCmd = newApiWriteCmd("DELETE")
 )
+
+const rdmMediaType = "application/vnd.inveniordm.v1+json"
+
+func mediaTypes(ctx *CmdContext) (accept, contentType string) {
+	accept, _ = ctx.Cmd.Flags().GetString("accept")
+	contentType, _ = ctx.Cmd.Flags().GetString("content-type")
+	return accept, contentType
+}
+
+var draftPath = regexp.MustCompile(`^/api/records/[^/]+/draft/?$`)
+
+// looksLegacy reports whether body uses the legacy Zenodo metadata schema
+// (e.g. creators[].name, upload_type) rather than InvenioRDM's.
+func looksLegacy(body any) bool {
+	root, _ := body.(map[string]any)
+	meta, _ := root["metadata"].(map[string]any)
+	if _, ok := meta["upload_type"]; ok {
+		return true
+	}
+	creators, _ := meta["creators"].([]any)
+	for _, c := range creators {
+		m, _ := c.(map[string]any)
+		if _, hasName := m["name"]; hasName {
+			if _, rdm := m["person_or_org"]; !rdm {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func newApiWriteCmd(method string) *cobra.Command {
 	var example string
@@ -56,7 +89,9 @@ func newApiWriteCmd(method string) *cobra.Command {
 		example = `  zenodo api post /api/records --data '{"metadata":{"title":"Test"}}'
   zenodo api post /api/records/12345/draft/actions/publish --confirm`
 	case "PUT":
-		example = `  zenodo api put /api/records/12345/draft --data '{"metadata":{"title":"Updated"}}' --confirm`
+		example = `  zenodo api put /api/records/12345/draft --content-type application/vnd.inveniordm.v1+json --data "$(cat rdm.json)" --confirm`
+	case "DELETE":
+		example = `  zenodo api delete /api/records/12345/draft --confirm`
 	}
 
 	return &cobra.Command{
@@ -64,12 +99,17 @@ func newApiWriteCmd(method string) *cobra.Command {
 		Short: fmt.Sprintf("Send a %s request to the Zenodo API", method),
 		Long: fmt.Sprintf(`Send a %s request with a JSON body to the specified API path.
 
-Use --data to provide the JSON request body. Without --data, sends an empty body.`, method),
+Use --data to provide the JSON request body. Without --data, sends an empty body.
+
+The draft endpoints speak InvenioRDM. Fetch with --accept %[2]s and send
+with --content-type %[2]s to edit a draft; legacy-format bodies PUT to a
+draft are rejected because they silently drop creators, license and more.`, method, rdmMediaType),
 		Example: example,
 		Args:    cobra.ExactArgs(1),
 		RunE: withAuth("api."+strings.ToLower(method), func(ctx *CmdContext) error {
 			path := zenodo.EnsureLeadingSlash(ctx.Args[0])
 			data, _ := ctx.Cmd.Flags().GetString("data")
+			accept, contentType := mediaTypes(ctx)
 
 			proceed, err := ctx.Gate.Allow(RiskHighWrite, Plan{
 				HumanMsg:  fmt.Sprintf("Would %s to %%s\n", method),
@@ -93,8 +133,13 @@ Use --data to provide the JSON request body. Without --data, sends an empty body
 				}
 			}
 
+			if method == "PUT" && draftPath.MatchString(path) && contentType == "" && looksLegacy(body) {
+				return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrValidationFailed,
+					"body uses the legacy Zenodo schema, which the InvenioRDM draft endpoint would silently truncate (dropping creators, license, ...); GET with --accept %s and PUT with --content-type %s", rdmMediaType, rdmMediaType))
+			}
+
 			var result any
-			err = ctx.Client.Do(ctx.Cmd.Context(), method, path, body, &result)
+			err = ctx.Client.DoWithMedia(ctx.Cmd.Context(), method, path, accept, contentType, body, &result)
 			if err != nil {
 				return ctx.R.Failure(ctx.Meta, apiError(err))
 			}
@@ -119,8 +164,15 @@ func printJSON(ctx *CmdContext, v any) error {
 func init() {
 	apiPostCmd.Flags().String("data", "", "JSON data to send in request body")
 	apiPutCmd.Flags().String("data", "", "JSON data to send in request body")
+	for _, c := range []*cobra.Command{apiGetCmd, apiPostCmd, apiPutCmd, apiDeleteCmd} {
+		c.Flags().String("accept", "", "Accept header (e.g. "+rdmMediaType+")")
+	}
+	for _, c := range []*cobra.Command{apiPostCmd, apiPutCmd, apiDeleteCmd} {
+		c.Flags().String("content-type", "", "Content-Type header (e.g. "+rdmMediaType+")")
+	}
 
 	apiCmd.AddCommand(apiGetCmd)
 	apiCmd.AddCommand(apiPostCmd)
 	apiCmd.AddCommand(apiPutCmd)
+	apiCmd.AddCommand(apiDeleteCmd)
 }

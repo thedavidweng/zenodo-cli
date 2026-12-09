@@ -34,7 +34,10 @@ zenodo search "climate data" --json | jq '.data.hits[].id'
 zenodo api get /api/records                          # GET request
 zenodo api get '/api/records?q=climate'              # query strings work too
 zenodo api post /api/records --data '{"metadata":{"title":"Test"}}' --confirm
-zenodo api put /api/records/ID/draft --data '{"metadata":{...}}' --confirm
+# Draft endpoints use the InvenioRDM schema; legacy-format PUT bodies are rejected
+zenodo api get /api/records/ID --accept application/vnd.inveniordm.v1+json
+zenodo api put /api/records/ID/draft --content-type application/vnd.inveniordm.v1+json --data '{"metadata":{...}}' --confirm
+zenodo api delete /api/records/ID/draft --confirm
 
 # Doctor
 zenodo doctor                                        # check config, profile, and token

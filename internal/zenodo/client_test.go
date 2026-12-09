@@ -1512,3 +1512,27 @@ func TestDoRetriesOn429(t *testing.T) {
 		t.Fatalf("expected 3 attempts (initial + 2 retries) for 429, got %d", n)
 	}
 }
+
+func TestDoWithMediaSetsHeaders(t *testing.T) {
+	var accept, ctype string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		accept, ctype = r.Header.Get("Accept"), r.Header.Get("Content-Type")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	c := zenodo.NewClient(srv.URL, "tok")
+	const rdm = "application/vnd.inveniordm.v1+json"
+	var out any
+	if err := c.DoWithMedia(context.Background(), "PUT", "/x", rdm, rdm, map[string]any{"a": 1}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if accept != rdm || ctype != rdm {
+		t.Errorf("got Accept=%q Content-Type=%q", accept, ctype)
+	}
+	if err := c.Do(context.Background(), "PUT", "/x", map[string]any{"a": 1}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if accept != "application/json" || ctype != "application/json" {
+		t.Errorf("defaults changed: Accept=%q Content-Type=%q", accept, ctype)
+	}
+}

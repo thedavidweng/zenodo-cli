@@ -25,4 +25,5 @@ type API interface {
 	ImportFiles(ctx context.Context, id string) error
 	ResolveLatest(ctx context.Context, id string) (string, error)
 	Do(ctx context.Context, method, path string, body, result any) error
+	DoWithMedia(ctx context.Context, method, path, accept, contentType string, body, result any) error
 }
