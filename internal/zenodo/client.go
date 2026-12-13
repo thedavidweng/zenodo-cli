@@ -7,9 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -20,14 +17,24 @@ type Client struct {
 	Token      string
 	HTTPClient *http.Client
 	Retries    int
+
+	authHeader string
 }
 
 func NewClient(baseURL, token string) *Client {
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		transport = &http.Transport{}
+	}
+	transport = transport.Clone()
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 16
 	return &Client{
 		BaseURL:    strings.TrimRight(baseURL, "/"),
 		Token:      token,
-		HTTPClient: &http.Client{Timeout: 30 * time.Second},
+		HTTPClient: &http.Client{Timeout: 30 * time.Second, Transport: transport},
 		Retries:    3,
+		authHeader: "Bearer " + token,
 	}
 }
 
@@ -46,251 +53,6 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("API error (HTTP %d): %s", e.StatusCode, e.Message)
-}
-
-// ListRecords returns records owned by the authenticated user.
-func (c *Client) ListRecords(ctx context.Context) (SearchResponse, error) {
-	var resp SearchResponse
-	err := c.do(ctx, http.MethodGet, "/api/user/records", nil, &resp)
-	return resp, err
-}
-
-// SearchRecords searches public records with the given query string.
-func (c *Client) SearchRecords(ctx context.Context, query string) (SearchResponse, error) {
-	var resp SearchResponse
-	err := c.do(ctx, http.MethodGet, "/api/records?q="+url.QueryEscape(query), nil, &resp)
-	return resp, err
-}
-
-// CreateRecord creates a new draft record with the given metadata.
-// meta can be a RecordMetadata struct or a raw map[string]any from JSON.
-func (c *Client) CreateRecord(ctx context.Context, meta any) (*Record, error) {
-	body := map[string]any{"metadata": meta}
-	var rec Record
-	if err := c.do(ctx, http.MethodPost, "/api/records", body, &rec); err != nil {
-		return nil, err
-	}
-	return &rec, nil
-}
-
-// GetRecord retrieves a published record by ID.
-func (c *Client) GetRecord(ctx context.Context, id string) (*Record, error) {
-	var rec Record
-	if err := c.do(ctx, http.MethodGet, "/api/records/"+id, nil, &rec); err != nil {
-		return nil, err
-	}
-	return &rec, nil
-}
-
-// GetDraft retrieves a draft record by ID.
-func (c *Client) GetDraft(ctx context.Context, id string) (*Record, error) {
-	var rec Record
-	if err := c.do(ctx, http.MethodGet, "/api/records/"+id+"/draft", nil, &rec); err != nil {
-		return nil, err
-	}
-	return &rec, nil
-}
-
-// DeleteDraft deletes a draft record by ID.
-func (c *Client) DeleteDraft(ctx context.Context, id string) error {
-	return c.do(ctx, http.MethodDelete, "/api/records/"+id+"/draft", nil, nil)
-}
-
-// PublishDraft publishes a draft record.
-func (c *Client) PublishDraft(ctx context.Context, id string) (*Record, error) {
-	var rec Record
-	if err := c.do(ctx, http.MethodPost, "/api/records/"+id+"/draft/actions/publish", nil, &rec); err != nil {
-		return nil, err
-	}
-	return &rec, nil
-}
-
-// NewVersion creates a new draft version of an existing record.
-func (c *Client) NewVersion(ctx context.Context, id string) (*Record, error) {
-	var rec Record
-	if err := c.do(ctx, http.MethodPost, "/api/records/"+id+"/versions", nil, &rec); err != nil {
-		return nil, err
-	}
-	return &rec, nil
-}
-
-// UploadFile uploads a local file to a draft record via init, content, commit.
-func (c *Client) UploadFile(ctx context.Context, id, filePath string) error {
-	info, err := os.Stat(filePath)
-	if err != nil {
-		return fmt.Errorf("read file %s: %w", filePath, err)
-	}
-	if info.IsDir() {
-		return fmt.Errorf("read file %s: is a directory", filePath)
-	}
-
-	filename := filepath.Base(filePath)
-
-	initBody := []map[string]any{{"key": filename}}
-	if err := c.do(ctx, http.MethodPost, "/api/records/"+id+"/draft/files", initBody, nil); err != nil {
-		return fmt.Errorf("init upload: %w", err)
-	}
-
-	openFile := func() (io.ReadCloser, error) {
-		return os.Open(filePath)
-	}
-	if err := c.doRequest(ctx, http.MethodPut, "/api/records/"+id+"/draft/files/"+url.PathEscape(filename)+"/content", openFile, "application/octet-stream", info.Size(), nil); err != nil {
-		return fmt.Errorf("upload content: %w", err)
-	}
-
-	if err := c.do(ctx, http.MethodPost, "/api/records/"+id+"/draft/files/"+url.PathEscape(filename)+"/commit", nil, nil); err != nil {
-		return fmt.Errorf("commit file: %w", err)
-	}
-
-	return nil
-}
-
-// ListFiles lists files in a draft record.
-func (c *Client) ListFiles(ctx context.Context, id string) ([]RecordFile, error) {
-	var resp struct {
-		Entries []RecordFile `json:"entries"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/api/records/"+id+"/draft/files", nil, &resp); err != nil {
-		return nil, err
-	}
-	return resp.Entries, nil
-}
-
-// DeleteFile deletes a file from a draft record.
-func (c *Client) DeleteFile(ctx context.Context, id, filename string) error {
-	return c.do(ctx, http.MethodDelete, "/api/records/"+id+"/draft/files/"+filename, nil, nil)
-}
-
-// ListPublishedFiles lists files on a published record.
-func (c *Client) ListPublishedFiles(ctx context.Context, id string) ([]RecordFile, error) {
-	var resp struct {
-		Entries []RecordFile `json:"entries"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/api/records/"+id+"/files", nil, &resp); err != nil {
-		return nil, err
-	}
-	return resp.Entries, nil
-}
-
-// ListVersions returns all versions of a record.
-func (c *Client) ListVersions(ctx context.Context, id string) (SearchResponse, error) {
-	var resp SearchResponse
-	err := c.do(ctx, http.MethodGet, "/api/records/"+id+"/versions", nil, &resp)
-	return resp, err
-}
-
-// ReserveDOI reserves a DOI for a draft record.
-func (c *Client) ReserveDOI(ctx context.Context, id string) (*Record, error) {
-	var rec Record
-	if err := c.do(ctx, http.MethodPost, "/api/records/"+id+"/draft/pids/doi", nil, &rec); err != nil {
-		return nil, err
-	}
-	return &rec, nil
-}
-
-// SubmitToCommunity submits a draft record for community review.
-func (c *Client) SubmitToCommunity(ctx context.Context, id, communityID string) error {
-	body := map[string]any{
-		"receiver": map[string]any{
-			"community": communityID,
-		},
-	}
-	return c.do(ctx, http.MethodPut, "/api/records/"+id+"/draft/review", body, nil)
-}
-
-// GetFile retrieves metadata for a single file in a draft record.
-func (c *Client) GetFile(ctx context.Context, id, filename string) (*RecordFile, error) {
-	var f RecordFile
-	if err := c.do(ctx, http.MethodGet, "/api/records/"+id+"/draft/files/"+filename, nil, &f); err != nil {
-		return nil, err
-	}
-	return &f, nil
-}
-
-// ImportFiles imports files from the previous version into a new draft.
-func (c *Client) ImportFiles(ctx context.Context, id string) error {
-	return c.do(ctx, http.MethodPost, "/api/records/"+id+"/draft/actions/files-import", nil, nil)
-}
-
-// ListRequests lists review/community-submission requests.
-func (c *Client) ListRequests(ctx context.Context, query string) (SearchResponse, error) {
-	var resp SearchResponse
-	path := "/api/requests"
-	if query != "" {
-		path += "?q=" + url.QueryEscape(query)
-	}
-	err := c.do(ctx, http.MethodGet, path, nil, &resp)
-	return resp, err
-}
-
-// ResolveLatest returns the ID of the latest version of a record.
-// If the record has no newer version, the original ID is returned.
-func (c *Client) ResolveLatest(ctx context.Context, id string) (string, error) {
-	var latestRec Record
-	if err := c.do(ctx, http.MethodGet, "/api/records/"+id+"/versions/latest", nil, &latestRec); err != nil {
-		return "", fmt.Errorf("resolve latest: %w", err)
-	}
-	return latestRec.ID, nil
-}
-
-// DownloadRecord downloads all files from a published record into destdir.
-func (c *Client) DownloadRecord(ctx context.Context, id, destdir string) error {
-	rec, err := c.GetRecord(ctx, id)
-	if err != nil {
-		return fmt.Errorf("get record: %w", err)
-	}
-
-	if err := os.MkdirAll(destdir, 0o755); err != nil {
-		return fmt.Errorf("create dir: %w", err)
-	}
-
-	for _, f := range rec.Files {
-		if err := c.downloadFile(ctx, id, destdir, f.Key); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func (c *Client) downloadFile(ctx context.Context, id, destdir, key string) error {
-	downloadURL := fmt.Sprintf("%s/api/records/%s/files/%s/content", c.BaseURL, id, url.PathEscape(key))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, http.NoBody)
-	if err != nil {
-		return fmt.Errorf("create request for %s: %w", key, err)
-	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
-	// Zenodo's content endpoint returns 406 for "application/octet-stream";
-	// content negotiation only accepts the browser-style default.
-	req.Header.Set("Accept", "*/*")
-
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("download %s: %w", key, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("download %s: HTTP %d", key, resp.StatusCode)
-	}
-
-	destPath := filepath.Join(destdir, key)
-	out, err := os.Create(destPath)
-	if err != nil {
-		return fmt.Errorf("create file %s: %w", destPath, err)
-	}
-
-	_, copyErr := io.Copy(out, resp.Body)
-	closeErr := out.Close()
-	if copyErr != nil {
-		_ = os.Remove(destPath)
-		return fmt.Errorf("write file %s: %w", destPath, copyErr)
-	}
-	if closeErr != nil {
-		_ = os.Remove(destPath)
-		return fmt.Errorf("close file %s: %w", destPath, closeErr)
-	}
-	return nil
 }
 
 // Do is the public wrapper used by the api command.
@@ -411,7 +173,11 @@ func parseRetryAfter(resp *http.Response) time.Duration {
 }
 
 func (c *Client) setAuthHeaders(req *http.Request, contentType string) {
-	req.Header.Set("Authorization", "Bearer "+c.Token)
+	auth := c.authHeader
+	if auth == "" {
+		auth = "Bearer " + c.Token
+	}
+	req.Header.Set("Authorization", auth)
 	req.Header.Set("Accept", "application/json")
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
@@ -437,8 +203,12 @@ func (c *Client) handleResponse(resp *http.Response, result any) error {
 		if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
 			return fmt.Errorf("decode response: %w", err)
 		}
+		return nil
 	}
 
+	// Drain a bounded prefix of the unread body so the transport can reuse
+	// the HTTP/1.1 keep-alive connection instead of closing it.
+	_, _ = io.CopyN(io.Discard, resp.Body, 4096)
 	return nil
 }
 
@@ -452,10 +222,15 @@ func parseAPIError(statusCode int, bodyBytes []byte) error {
 	}
 	msg := ""
 	if json.Unmarshal(bodyBytes, &apiErr) == nil {
-		msg = apiErr.Message
+		var sb strings.Builder
+		sb.WriteString(apiErr.Message)
 		for _, e := range apiErr.Errors {
-			msg += fmt.Sprintf("; %s: %s", e.Field, strings.Join(e.Messages, ", "))
+			sb.WriteString("; ")
+			sb.WriteString(e.Field)
+			sb.WriteString(": ")
+			sb.WriteString(strings.Join(e.Messages, ", "))
 		}
+		msg = sb.String()
 	}
 	if msg == "" {
 		msg = string(bodyBytes)

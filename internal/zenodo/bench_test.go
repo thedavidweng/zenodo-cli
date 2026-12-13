@@ -1,10 +1,12 @@
 package zenodo
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -183,6 +185,44 @@ func BenchmarkHandleResponseNoContent(b *testing.B) {
 			b.Fatal(err)
 		}
 		if err := c.handleResponse(resp, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDownloadRecord(b *testing.B) {
+	const numFiles = 12
+	fileBody := strings.Repeat("x", 128*1024)
+
+	var filesJSON strings.Builder
+	filesJSON.WriteString("[")
+	for i := range numFiles {
+		if i > 0 {
+			filesJSON.WriteString(",")
+		}
+		fmt.Fprintf(&filesJSON, `{"key": "file%02d.bin", "size": %d, "checksum": "md5:x"}`, i, len(fileBody))
+	}
+	filesJSON.WriteString("]")
+	recordJSON := fmt.Sprintf(`{"id": "1", "status": "published", "metadata": {"title": "t"}, "files": %s}`, filesJSON.String())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/content") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(fileBody))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(recordJSON))
+	}))
+	b.Cleanup(srv.Close)
+
+	c := NewClient(srv.URL, "bench-token")
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := c.DownloadRecord(ctx, "1", b.TempDir()); err != nil {
 			b.Fatal(err)
 		}
 	}
