@@ -122,10 +122,12 @@ func (c *Client) DownloadRecord(ctx context.Context, id, destdir string) error {
 		}()
 	}
 
+	fed := 0
 feed:
 	for _, f := range rec.Files {
 		select {
 		case jobs <- f.Key:
+			fed++
 		case <-ctx.Done():
 			break feed
 		}
@@ -137,8 +139,13 @@ feed:
 	case err := <-errCh:
 		return err
 	default:
-		return nil
 	}
+	// A caller-side cancellation can stop the feed before every file was
+	// even started; never report that partial download as success.
+	if fed < len(rec.Files) {
+		return fmt.Errorf("download incomplete: %w", ctx.Err())
+	}
+	return nil
 }
 
 func (c *Client) downloadFile(ctx context.Context, id, destdir, key string) error {
@@ -165,6 +172,9 @@ func (c *Client) downloadFile(ctx context.Context, id, destdir, key string) erro
 	destPath, err := safeDestPath(destdir, key)
 	if err != nil {
 		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return fmt.Errorf("create dir for %s: %w", destPath, err)
 	}
 	out, err := os.Create(destPath)
 	if err != nil {
