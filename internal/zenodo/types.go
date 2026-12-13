@@ -20,21 +20,52 @@ type Record struct {
 func (r *Record) UnmarshalJSON(data []byte) error {
 	type Alias Record
 	aux := &struct {
-		ID any `json:"id"`
+		ID json.RawMessage `json:"id"`
 		*Alias
 	}{Alias: (*Alias)(r)}
 	if err := json.Unmarshal(data, aux); err != nil {
 		return err
 	}
-	switch v := aux.ID.(type) {
-	case string:
-		r.ID = v
-	case float64:
-		r.ID = strconv.FormatInt(int64(v), 10)
-	default:
-		r.ID = fmt.Sprintf("%v", v)
-	}
+	r.ID = parseRawID(aux.ID)
 	return nil
+}
+
+func parseRawID(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return "<nil>"
+	}
+	if raw[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return s
+		}
+	}
+	if isJSONInt(raw) {
+		return string(raw)
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return string(raw)
+	}
+	switch n := v.(type) {
+	case float64:
+		return strconv.FormatInt(int64(n), 10)
+	default:
+		return fmt.Sprintf("%v", n)
+	}
+}
+
+func isJSONInt(raw json.RawMessage) bool {
+	for i, b := range raw {
+		if b >= '0' && b <= '9' {
+			continue
+		}
+		if b == '-' && i == 0 {
+			continue
+		}
+		return false
+	}
+	return len(raw) > 0
 }
 
 // RecordMetadata holds the descriptive metadata for a record.
