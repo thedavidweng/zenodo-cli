@@ -120,6 +120,31 @@ func TestRunFileBatchBoundedConcurrency(t *testing.T) {
 	}
 }
 
+func TestRunFileBatchReportsExternalCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan string, 2)
+
+	err := runFileBatch(ctx, []string{"first", "second"}, 1, func(_ context.Context, item string) error {
+		started <- item
+		if item == "first" {
+			cancel()
+		}
+		return nil
+	})
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("runFileBatch error = %v, want context canceled", err)
+	}
+	if item := <-started; item != "first" {
+		t.Fatalf("first started item = %s, want first", item)
+	}
+	select {
+	case item := <-started:
+		t.Fatalf("%s started after external cancellation", item)
+	default:
+	}
+}
+
 func TestRunFileBatchStopsQueuedItemsWithoutCancelingActive(t *testing.T) {
 	slowStarted := make(chan struct{})
 	releaseSlow := make(chan struct{})

@@ -55,8 +55,12 @@ loop:
 	wg.Wait()
 
 	mu.Lock()
-	defer mu.Unlock()
-	return firstErr
+	err := firstErr
+	mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func runFilesBatch(ctx *CmdContext, risk RiskTier, humanMsg string, items []string, successVerb string, label func(string) string, op func(context.Context, string) error) error {
