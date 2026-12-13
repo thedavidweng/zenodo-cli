@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.1](https://github.com/thedavidweng/zenodo-cli/compare/v0.4.0...v0.4.1) (2026-12-13)
+
+
+### Performance
+
+* **cli:** parallelize multi-file upload and delete ([#71](https://github.com/thedavidweng/zenodo-cli/issues/71)) ([88348d7](https://github.com/thedavidweng/zenodo-cli/commit/88348d7bc081402f9925c6351879eb78980ebfe9))
+* **zenodo:** transport pooling, keep-alive draining, parallel downloads, fast decoding ([#72](https://github.com/thedavidweng/zenodo-cli/issues/72)) ([5d40abf](https://github.com/thedavidweng/zenodo-cli/commit/5d40abf0c5135651fb3f2bea7e033b8fdb9af794))
+
 ## [0.4.0](https://github.com/thedavidweng/zenodo-cli/compare/v0.3.5...v0.4.0) (2026-12-09)
 
 
