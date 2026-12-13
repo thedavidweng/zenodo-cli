@@ -173,9 +173,6 @@ func (c *Client) downloadFile(ctx context.Context, id, destdir, key string) erro
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-		return fmt.Errorf("create dir for %s: %w", destPath, err)
-	}
 	out, err := os.Create(destPath)
 	if err != nil {
 		return fmt.Errorf("create file %s: %w", destPath, err)
@@ -200,12 +197,28 @@ func (c *Client) downloadFile(ctx context.Context, id, destdir, key string) erro
 	return nil
 }
 
-// safeDestPath joins key onto destdir and rejects keys that escape it.
+// safeDestPath joins key onto destdir, creates its parent directories, and
+// rejects keys that escape destdir either lexically or through symlinks.
 func safeDestPath(destdir, key string) (string, error) {
 	destPath := filepath.Join(destdir, key)
 	rel, err := filepath.Rel(destdir, destPath)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("file key %q escapes destination directory", key)
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return "", fmt.Errorf("create dir for %s: %w", destPath, err)
+	}
+	realDest, err := filepath.EvalSymlinks(destdir)
+	if err != nil {
+		return "", fmt.Errorf("resolve destination dir: %w", err)
+	}
+	realParent, err := filepath.EvalSymlinks(filepath.Dir(destPath))
+	if err != nil {
+		return "", fmt.Errorf("resolve parent dir for %s: %w", destPath, err)
+	}
+	rel, err = filepath.Rel(realDest, realParent)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("file key %q escapes destination directory through a symlink", key)
 	}
 	return destPath, nil
 }
