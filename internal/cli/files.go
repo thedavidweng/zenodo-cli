@@ -31,6 +31,10 @@ loop:
 		}
 		select {
 		case sem <- struct{}{}:
+			if batchCtx.Err() != nil {
+				<-sem
+				break loop
+			}
 		case <-batchCtx.Done():
 			break loop
 		}
