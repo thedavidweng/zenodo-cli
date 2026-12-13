@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/thedavidweng/zenodo-cli/internal/model"
 	"github.com/thedavidweng/zenodo-cli/internal/testutil"
 	"github.com/thedavidweng/zenodo-cli/internal/zenodo"
 )
@@ -142,6 +143,35 @@ func TestRunFileBatchReportsExternalCancellation(t *testing.T) {
 	case item := <-started:
 		t.Fatalf("%s started after external cancellation", item)
 	default:
+	}
+}
+
+func TestFilesUploadCancellationReturnsInterrupted(t *testing.T) {
+	_, cfgPath := setupFakeZenodoTest(t)
+	cmd := filesSubcmd("upload")
+	resetFlags(cmd)
+
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	app := &AppContext{
+		ConfigFile: cfgPath,
+		Profile:    "test",
+		Timeout:    30 * time.Second,
+		StartedAt:  time.Now(),
+		RequestID:  "test-request",
+	}
+	ctx, cancel := context.WithCancel(WithAppContext(context.Background(), app))
+	cancel()
+	cmd.SetContext(ctx)
+
+	err := cmd.RunE(cmd, []string{"record-id", "missing-file"})
+	var cmdErr *model.CommandError
+	if !errors.As(err, &cmdErr) {
+		t.Fatalf("files upload error = %T %v, want CommandError", err, err)
+	}
+	if cmdErr.Code != model.ErrInterrupted {
+		t.Fatalf("files upload error code = %s, want %s", cmdErr.Code, model.ErrInterrupted)
 	}
 }
 

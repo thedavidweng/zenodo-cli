@@ -2,11 +2,15 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
 
 	"github.com/spf13/cobra"
+
+	"github.com/thedavidweng/zenodo-cli/internal/model"
+	"github.com/thedavidweng/zenodo-cli/internal/output"
 )
 
 var filesCmd = &cobra.Command{
@@ -71,6 +75,9 @@ func runFilesBatch(ctx *CmdContext, risk RiskTier, humanMsg string, items []stri
 		Data:      map[string]any{"record_id": id, "files": items, "count": len(items)},
 	}, func() error {
 		if err := runFileBatch(ctx.Cmd.Context(), items, 4, op); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrInterrupted, "interrupted"))
+			}
 			return ctx.R.Failure(ctx.Meta, apiError(err))
 		}
 		return ctx.R.Render(ctx.Meta, map[string]any{
