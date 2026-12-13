@@ -24,13 +24,21 @@ func runFileBatch(ctx context.Context, items []string, workers int, fn func(cont
 	var mu sync.Mutex
 	var firstErr error
 
+loop:
 	for _, item := range items {
+		if batchCtx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-batchCtx.Done():
+			break loop
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(item string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := fn(batchCtx, item); err != nil {
+			if err := fn(ctx, item); err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err

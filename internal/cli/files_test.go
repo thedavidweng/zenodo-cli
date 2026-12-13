@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -116,6 +117,51 @@ func TestRunFileBatchBoundedConcurrency(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatalf("runFileBatch: %v", err)
+	}
+}
+
+func TestRunFileBatchStopsQueuedItemsWithoutCancelingActive(t *testing.T) {
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	slowCtxErr := make(chan error, 1)
+	queuedCtxErr := make(chan error, 1)
+	batchErr := errors.New("batch failure")
+	done := make(chan error, 1)
+
+	go func() {
+		done <- runFileBatch(context.Background(), []string{"slow", "fail", "queued"}, 2, func(ctx context.Context, item string) error {
+			switch item {
+			case "slow":
+				close(slowStarted)
+				<-releaseSlow
+				slowCtxErr <- ctx.Err()
+				return nil
+			case "fail":
+				<-slowStarted
+				return batchErr
+			case "queued":
+				queuedCtxErr <- ctx.Err()
+				return nil
+			default:
+				return nil
+			}
+		})
+	}()
+
+	<-slowStarted
+	<-time.After(50 * time.Millisecond)
+	close(releaseSlow)
+
+	if err := <-done; !errors.Is(err, batchErr) {
+		t.Fatalf("runFileBatch error = %v, want %v", err, batchErr)
+	}
+	if err := <-slowCtxErr; err != nil {
+		t.Fatalf("active item context was canceled: %v", err)
+	}
+	select {
+	case err := <-queuedCtxErr:
+		t.Fatalf("queued item started after the first error with context error %v", err)
+	default:
 	}
 }
 
