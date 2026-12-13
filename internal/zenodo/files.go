@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 )
 
@@ -97,6 +96,12 @@ func (c *Client) DownloadRecord(ctx context.Context, id, destdir string) error {
 		return fmt.Errorf("create dir: %w", err)
 	}
 
+	root, err := os.OpenRoot(destdir)
+	if err != nil {
+		return fmt.Errorf("open destination dir: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -110,7 +115,7 @@ func (c *Client) DownloadRecord(ctx context.Context, id, destdir string) error {
 		go func() {
 			defer wg.Done()
 			for key := range jobs {
-				if err := c.downloadFile(ctx, id, destdir, key); err != nil {
+				if err := c.downloadFile(ctx, id, root, key); err != nil {
 					select {
 					case errCh <- err:
 					default:
@@ -148,7 +153,7 @@ feed:
 	return nil
 }
 
-func (c *Client) downloadFile(ctx context.Context, id, destdir, key string) error {
+func (c *Client) downloadFile(ctx context.Context, id string, root *os.Root, key string) error {
 	downloadURL := fmt.Sprintf("%s/api/records/%s/files/%s/content", c.BaseURL, id, url.PathEscape(key))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, http.NoBody)
 	if err != nil {
@@ -169,13 +174,17 @@ func (c *Client) downloadFile(ctx context.Context, id, destdir, key string) erro
 		return fmt.Errorf("download %s: HTTP %d", key, resp.StatusCode)
 	}
 
-	destPath, err := safeDestPath(destdir, key)
-	if err != nil {
-		return err
+	// os.Root operations reject any path escaping destdir, including
+	// through symlinks and ".." elements in hostile file keys.
+	rel := filepath.FromSlash(key)
+	if dir := filepath.Dir(rel); dir != "." {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create dir for %s: %w", key, err)
+		}
 	}
-	out, err := os.Create(destPath)
+	out, err := root.Create(rel)
 	if err != nil {
-		return fmt.Errorf("create file %s: %w", destPath, err)
+		return fmt.Errorf("create file %s: %w", key, err)
 	}
 
 	bufp, ok := copyBufPool.Get().(*[]byte)
@@ -187,38 +196,12 @@ func (c *Client) downloadFile(ctx context.Context, id, destdir, key string) erro
 	copyBufPool.Put(bufp)
 	closeErr := out.Close()
 	if copyErr != nil {
-		_ = os.Remove(destPath)
-		return fmt.Errorf("write file %s: %w", destPath, copyErr)
+		_ = root.Remove(rel)
+		return fmt.Errorf("write file %s: %w", key, copyErr)
 	}
 	if closeErr != nil {
-		_ = os.Remove(destPath)
-		return fmt.Errorf("close file %s: %w", destPath, closeErr)
+		_ = root.Remove(rel)
+		return fmt.Errorf("close file %s: %w", key, closeErr)
 	}
 	return nil
-}
-
-// safeDestPath joins key onto destdir, creates its parent directories, and
-// rejects keys that escape destdir either lexically or through symlinks.
-func safeDestPath(destdir, key string) (string, error) {
-	destPath := filepath.Join(destdir, key)
-	rel, err := filepath.Rel(destdir, destPath)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("file key %q escapes destination directory", key)
-	}
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-		return "", fmt.Errorf("create dir for %s: %w", destPath, err)
-	}
-	realDest, err := filepath.EvalSymlinks(destdir)
-	if err != nil {
-		return "", fmt.Errorf("resolve destination dir: %w", err)
-	}
-	realParent, err := filepath.EvalSymlinks(filepath.Dir(destPath))
-	if err != nil {
-		return "", fmt.Errorf("resolve parent dir for %s: %w", destPath, err)
-	}
-	rel, err = filepath.Rel(realDest, realParent)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("file key %q escapes destination directory through a symlink", key)
-	}
-	return destPath, nil
 }
