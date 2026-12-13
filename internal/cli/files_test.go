@@ -3,13 +3,16 @@ package cli
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/thedavidweng/zenodo-cli/internal/testutil"
 	"github.com/thedavidweng/zenodo-cli/internal/zenodo"
 )
 
@@ -80,6 +83,116 @@ func TestFilesUploadMultipleFiles(t *testing.T) {
 	}
 	if !strings.Contains(out, "Uploaded") {
 		t.Errorf("expected 'Uploaded' in output: %s", out)
+	}
+}
+
+func TestRunFileBatchBoundedConcurrency(t *testing.T) {
+	items := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	started := make(chan string, len(items))
+	release := make(chan struct{})
+	done := make(chan error, 1)
+
+	go func() {
+		done <- runFileBatch(context.Background(), items, 4, func(ctx context.Context, item string) error {
+			started <- item
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+
+	for range 4 {
+		<-started
+	}
+	select {
+	case item := <-started:
+		t.Fatalf("fifth item %s started before a worker finished", item)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("runFileBatch: %v", err)
+	}
+}
+
+func TestFilesUploadConcurrentOrderedOutput(t *testing.T) {
+	fz, cfgPath := setupFakeZenodoTest(t)
+	client := newTestClient(fz)
+
+	rec, err := client.CreateRecord(context.Background(), zenodo.RecordMetadata{
+		Title: "Concurrent Upload", Description: "multi", PublicationDate: "2026-01-01",
+		ResourceType: zenodo.ResourceType{Type: "dataset"},
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	names := []string{"a.csv", "b.csv", "c.csv", "d.csv", "e.csv", "f.csv"}
+	filePaths := make([]string, 0, len(names))
+	for _, name := range names {
+		p := filepath.Join(tmpDir, name)
+		if err := os.WriteFile(p, []byte("data"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		filePaths = append(filePaths, p)
+	}
+
+	out, err := runCmd(t, cfgPath, filesSubcmd("upload"), append([]string{rec.ID}, filePaths...), nil, nil)
+	if err != nil {
+		t.Fatalf("files upload concurrent: %v", err)
+	}
+	lastIndex := -1
+	for _, name := range names {
+		line := "Uploaded " + name
+		index := strings.Index(out, line)
+		if index == -1 {
+			t.Fatalf("expected %q in output: %s", line, out)
+		}
+		if index < lastIndex {
+			t.Fatalf("output lines out of argument order: %s", out)
+		}
+		lastIndex = index
+	}
+
+	uploaded, err := client.ListFiles(context.Background(), rec.ID)
+	if err != nil {
+		t.Fatalf("list uploaded: %v", err)
+	}
+	if len(uploaded) != len(names) {
+		t.Fatalf("uploaded count = %d, want %d", len(uploaded), len(names))
+	}
+}
+
+func TestFilesUploadJSONHasNoHumanOutput(t *testing.T) {
+	fz, cfgPath := setupFakeZenodoTest(t)
+	client := newTestClient(fz)
+
+	rec, err := client.CreateRecord(context.Background(), zenodo.RecordMetadata{
+		Title: "JSON Batch Upload", Description: "json", PublicationDate: "2026-01-01",
+		ResourceType: zenodo.ResourceType{Type: "dataset"},
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	tmpFile := filepath.Join(tmpDir, "data.json")
+	if err := os.WriteFile(tmpFile, []byte(`{"key":"value"}`), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	out, err := runCmd(t, cfgPath, filesSubcmd("upload"), []string{rec.ID, tmpFile}, map[string]bool{"json": true}, nil)
+	if err != nil {
+		t.Fatalf("files upload --json: %v", err)
+	}
+	trimmed := strings.TrimSpace(out)
+	if !strings.HasPrefix(trimmed, "{") || strings.Contains(trimmed, "Uploaded") {
+		t.Fatalf("human output leaked into JSON output: %s", out)
 	}
 }
 
@@ -414,6 +527,87 @@ func TestFilesDeleteJSON(t *testing.T) {
 	}
 }
 
+func TestFilesDeleteConcurrentOrderedOutput(t *testing.T) {
+	fz, cfgPath := setupFakeZenodoTest(t)
+	client := newTestClient(fz)
+
+	rec, err := client.CreateRecord(context.Background(), zenodo.RecordMetadata{
+		Title: "Concurrent Delete", Description: "multi", PublicationDate: "2026-01-01",
+		ResourceType: zenodo.ResourceType{Type: "dataset"},
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	names := []string{"a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"}
+	for _, name := range names {
+		p := filepath.Join(tmpDir, name)
+		if err := os.WriteFile(p, []byte("data"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if err := client.UploadFile(context.Background(), rec.ID, p); err != nil {
+			t.Fatalf("upload %s: %v", name, err)
+		}
+	}
+
+	out, err := runCmd(t, cfgPath, filesSubcmd("delete"), append([]string{rec.ID}, names...), map[string]bool{"confirm": true}, nil)
+	if err != nil {
+		t.Fatalf("files delete concurrent: %v", err)
+	}
+	lastIndex := -1
+	for _, name := range names {
+		line := "Deleted " + name
+		index := strings.Index(out, line)
+		if index == -1 {
+			t.Fatalf("expected %q in output: %s", line, out)
+		}
+		if index < lastIndex {
+			t.Fatalf("output lines out of argument order: %s", out)
+		}
+		lastIndex = index
+	}
+
+	remaining, err := client.ListFiles(context.Background(), rec.ID)
+	if err != nil {
+		t.Fatalf("list remaining: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("remaining count = %d, want 0", len(remaining))
+	}
+}
+
+func TestFilesDeleteJSONHasNoHumanOutput(t *testing.T) {
+	fz, cfgPath := setupFakeZenodoTest(t)
+	client := newTestClient(fz)
+
+	rec, err := client.CreateRecord(context.Background(), zenodo.RecordMetadata{
+		Title: "JSON Batch Delete", Description: "json", PublicationDate: "2026-01-01",
+		ResourceType: zenodo.ResourceType{Type: "dataset"},
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	tmpFile := filepath.Join(tmpDir, "del.txt")
+	if err := os.WriteFile(tmpFile, []byte("del"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := client.UploadFile(context.Background(), rec.ID, tmpFile); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+
+	out, err := runCmd(t, cfgPath, filesSubcmd("delete"), []string{rec.ID, "del.txt"}, map[string]bool{"json": true, "confirm": true}, nil)
+	if err != nil {
+		t.Fatalf("files delete --json: %v", err)
+	}
+	trimmed := strings.TrimSpace(out)
+	if !strings.HasPrefix(trimmed, "{") || strings.Contains(trimmed, "Deleted") {
+		t.Fatalf("human output leaked into JSON output: %s", out)
+	}
+}
+
 func TestFilesInfoCommand(t *testing.T) {
 	fz, cfgPath := setupFakeZenodoTest(t)
 	client := newTestClient(fz)
@@ -662,5 +856,44 @@ func TestFilesImportJSON(t *testing.T) {
 	}
 	if !strings.Contains(out, rec.ID) {
 		t.Errorf("expected record ID in JSON output: %s", out)
+	}
+}
+
+func BenchmarkFilesUploadBatch(b *testing.B) {
+	fz := testutil.NewFakeZenodo(testToken)
+	defer fz.Close()
+	client := newTestClient(fz)
+
+	tmpDir := b.TempDir()
+	filePaths := make([]string, 0, 8)
+	for i := range 8 {
+		p := filepath.Join(tmpDir, fmt.Sprintf("bench-%d.dat", i))
+		if err := os.WriteFile(p, bytes.Repeat([]byte("x"), 1024), 0o644); err != nil {
+			b.Fatalf("write %s: %v", p, err)
+		}
+		filePaths = append(filePaths, p)
+	}
+
+	for _, workers := range []int{1, 4} {
+		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				rec, err := client.CreateRecord(context.Background(), zenodo.RecordMetadata{
+					Title: "Benchmark Upload", Description: "bench", PublicationDate: "2026-01-01",
+					ResourceType: zenodo.ResourceType{Type: "dataset"},
+				})
+				if err != nil {
+					b.Fatalf("seed: %v", err)
+				}
+				b.StartTimer()
+
+				if err := runFileBatch(context.Background(), filePaths, workers, func(ctx context.Context, filePath string) error {
+					return client.UploadFile(ctx, rec.ID, filePath)
+				}); err != nil {
+					b.Fatalf("upload batch: %v", err)
+				}
+			}
+		})
 	}
 }

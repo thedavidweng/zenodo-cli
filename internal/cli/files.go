@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
+	"sync"
 
 	"github.com/spf13/cobra"
 )
@@ -11,6 +13,60 @@ var filesCmd = &cobra.Command{
 	Use:   "files",
 	Short: "Manage files in Zenodo records",
 	Long:  "Upload, list, and download files attached to Zenodo records.",
+}
+
+func runFileBatch(ctx context.Context, items []string, workers int, fn func(context.Context, string) error) error {
+	batchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+
+	for _, item := range items {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(item string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := fn(batchCtx, item); err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				cancel()
+			}
+		}(item)
+	}
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	return firstErr
+}
+
+func runFilesBatch(ctx *CmdContext, risk RiskTier, humanMsg string, items []string, successVerb string, label func(string) string, op func(context.Context, string) error) error {
+	id := ctx.Args[0]
+	return runGatedAction(ctx, risk, Plan{
+		HumanMsg:  humanMsg,
+		HumanArgs: []any{items[0], id},
+		Data:      map[string]any{"record_id": id, "files": items, "count": len(items)},
+	}, func() error {
+		if err := runFileBatch(ctx.Cmd.Context(), items, 4, op); err != nil {
+			return ctx.R.Failure(ctx.Meta, apiError(err))
+		}
+		return ctx.R.Render(ctx.Meta, map[string]any{
+			"record_id": id,
+			"files":     items,
+			"count":     len(items),
+		}, func() {
+			for _, item := range items {
+				ctx.R.Human("%s %s\n", successVerb, label(item))
+			}
+		})
+	})
 }
 
 var filesUploadCmd = &cobra.Command{
@@ -27,34 +83,12 @@ The record must be a draft (not published).`,
 	RunE: withAuth("files.upload", func(ctx *CmdContext) error {
 		id := ctx.Args[0]
 		files := ctx.Args[1:]
-
-		proceed, err := ctx.Gate.Allow(RiskMediumWrite, Plan{
-			HumanMsg:  "Would upload %s to %s\n",
-			HumanArgs: []any{files[0], id},
-			Data:      map[string]any{"record_id": id, "files": files, "count": len(files)},
-		})
-		if err != nil {
-			return err
-		}
-		if !proceed {
-			return nil
-		}
-
-		for _, filePath := range files {
-			if err := ctx.Client.UploadFile(ctx.Cmd.Context(), id, filePath); err != nil {
-				return ctx.R.Failure(ctx.Meta, apiError(fmt.Errorf("uploading %s: %w", filePath, err)))
+		return runFilesBatch(ctx, RiskMediumWrite, "Would upload %s to %s\n", files, "Uploaded", filepath.Base, func(batchCtx context.Context, filePath string) error {
+			if err := ctx.Client.UploadFile(batchCtx, id, filePath); err != nil {
+				return fmt.Errorf("uploading %s: %w", filePath, err)
 			}
-			ctx.R.Human("Uploaded %s\n", filepath.Base(filePath))
-		}
-
-		if ctx.App.JSON {
-			return ctx.R.Success(ctx.Meta, map[string]any{
-				"record_id": id,
-				"files":     files,
-				"count":     len(files),
-			}, nil)
-		}
-		return nil
+			return nil
+		})
 	}),
 }
 
@@ -100,34 +134,12 @@ Only works on draft records. Published records cannot have files removed.`,
 	RunE: withAuth("files.delete", func(ctx *CmdContext) error {
 		id := ctx.Args[0]
 		filenames := ctx.Args[1:]
-
-		proceed, err := ctx.Gate.Allow(RiskHighWrite, Plan{
-			HumanMsg:  "Would delete %s from %s\n",
-			HumanArgs: []any{filenames[0], id},
-			Data:      map[string]any{"record_id": id, "files": filenames},
-		})
-		if err != nil {
-			return err
-		}
-		if !proceed {
-			return nil
-		}
-
-		for _, name := range filenames {
-			if err := ctx.Client.DeleteFile(ctx.Cmd.Context(), id, name); err != nil {
-				return ctx.R.Failure(ctx.Meta, apiError(fmt.Errorf("deleting %s: %w", name, err)))
+		return runFilesBatch(ctx, RiskHighWrite, "Would delete %s from %s\n", filenames, "Deleted", func(name string) string { return name }, func(batchCtx context.Context, name string) error {
+			if err := ctx.Client.DeleteFile(batchCtx, id, name); err != nil {
+				return fmt.Errorf("deleting %s: %w", name, err)
 			}
-			ctx.R.Human("Deleted %s\n", name)
-		}
-
-		if ctx.App.JSON {
-			return ctx.R.Success(ctx.Meta, map[string]any{
-				"record_id": id,
-				"files":     filenames,
-				"count":     len(filenames),
-			}, nil)
-		}
-		return nil
+			return nil
+		})
 	}),
 }
 
