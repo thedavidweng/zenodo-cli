@@ -2,19 +2,29 @@ package zenodo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 )
 
-const downloadConcurrency = 6
+const (
+	downloadConcurrency  = 6
+	copyBufferSize       = 64 * 1024
+	largeFileThreshold   = 8 * 1024 * 1024
+	transferStreamBudget = 10
+)
+
+var errRangeUnsupported = errors.New("range download unsupported")
 
 var copyBufPool = sync.Pool{New: func() any {
-	buf := make([]byte, 64*1024)
+	buf := make([]byte, copyBufferSize)
 	return &buf
 }}
 
@@ -105,8 +115,9 @@ func (c *Client) DownloadRecord(ctx context.Context, id, destdir string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	jobs := make(chan string)
+	jobs := make(chan RecordFile)
 	errCh := make(chan error, 1)
+	transferBudget := make(chan struct{}, transferStreamBudget)
 
 	var wg sync.WaitGroup
 	workers := min(downloadConcurrency, max(len(rec.Files), 1))
@@ -114,8 +125,8 @@ func (c *Client) DownloadRecord(ctx context.Context, id, destdir string) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for key := range jobs {
-				if err := c.downloadFile(ctx, id, root, key); err != nil {
+			for file := range jobs {
+				if err := c.downloadFileWithSize(ctx, id, root, file, transferBudget); err != nil {
 					select {
 					case errCh <- err:
 					default:
@@ -131,7 +142,7 @@ func (c *Client) DownloadRecord(ctx context.Context, id, destdir string) error {
 feed:
 	for _, f := range rec.Files {
 		select {
-		case jobs <- f.Key:
+		case jobs <- f:
 			fed++
 		case <-ctx.Done():
 			break feed
@@ -153,17 +164,23 @@ feed:
 	return nil
 }
 
-func (c *Client) downloadFile(ctx context.Context, id string, root *os.Root, key string) error {
-	downloadURL := fmt.Sprintf("%s/api/records/%s/files/%s/content", c.BaseURL, id, url.PathEscape(key))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, http.NoBody)
-	if err != nil {
-		return fmt.Errorf("create request for %s: %w", key, err)
+func (c *Client) downloadFileWithSize(ctx context.Context, id string, root *os.Root, file RecordFile, budget chan struct{}) error {
+	if file.Size >= largeFileThreshold {
+		return c.downloadFileRanged(ctx, id, root, file.Key, file.Size, budget)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
-	// Zenodo's content endpoint returns 406 for "application/octet-stream";
-	// content negotiation only accepts the browser-style default.
-	req.Header.Set("Accept", "*/*")
+	return c.downloadFileSerial(ctx, id, root, file.Key, file.Size, budget)
+}
 
+func (c *Client) downloadFileSerial(ctx context.Context, id string, root *os.Root, key string, size int64, budget chan struct{}) error {
+	if err := acquireTransferStream(ctx, budget); err != nil {
+		return fmt.Errorf("download %s: %w", key, err)
+	}
+	defer releaseTransferStream(budget)
+
+	req, err := c.newFileContentRequest(ctx, id, key, "")
+	if err != nil {
+		return err
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("download %s: %w", key, err)
@@ -174,26 +191,11 @@ func (c *Client) downloadFile(ctx context.Context, id string, root *os.Root, key
 		return fmt.Errorf("download %s: HTTP %d", key, resp.StatusCode)
 	}
 
-	// os.Root operations reject any path escaping destdir, including
-	// through symlinks and ".." elements in hostile file keys.
-	rel := filepath.FromSlash(key)
-	if dir := filepath.Dir(rel); dir != "." {
-		if err := root.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("create dir for %s: %w", key, err)
-		}
-	}
-	out, err := root.Create(rel)
+	out, rel, err := createDownloadOutput(root, key)
 	if err != nil {
-		return fmt.Errorf("create file %s: %w", key, err)
+		return err
 	}
-
-	bufp, ok := copyBufPool.Get().(*[]byte)
-	if !ok {
-		fresh := make([]byte, 64*1024)
-		bufp = &fresh
-	}
-	_, copyErr := io.CopyBuffer(out, resp.Body, *bufp)
-	copyBufPool.Put(bufp)
+	written, copyErr := copySequential(out, resp.Body)
 	closeErr := out.Close()
 	if copyErr != nil {
 		_ = root.Remove(rel)
@@ -203,5 +205,342 @@ func (c *Client) downloadFile(ctx context.Context, id string, root *os.Root, key
 		_ = root.Remove(rel)
 		return fmt.Errorf("close file %s: %w", key, closeErr)
 	}
+	if size >= 0 && written != size {
+		_ = root.Remove(rel)
+		return fmt.Errorf("write file %s: wrote %d bytes, expected %d", key, written, size)
+	}
 	return nil
+}
+
+func (c *Client) downloadFileRanged(ctx context.Context, id string, root *os.Root, key string, size int64, budget chan struct{}) error {
+	out, rel, err := createDownloadOutput(root, key)
+	if err != nil {
+		return err
+	}
+	if err := out.Truncate(size); err != nil {
+		_ = out.Close()
+		_ = root.Remove(rel)
+		return fmt.Errorf("allocate file %s: %w", key, err)
+	}
+
+	parts := splitByteRanges(size, rangeStreamCount(size))
+	first := parts[0]
+	rangeCtx, cancelRanges := context.WithCancel(ctx)
+	defer cancelRanges()
+
+	if err := acquireTransferStream(rangeCtx, budget); err != nil {
+		_ = out.Close()
+		_ = root.Remove(rel)
+		return fmt.Errorf("download %s: %w", key, err)
+	}
+	req, err := c.newFileContentRequest(rangeCtx, id, key, formatByteRange(first))
+	if err != nil {
+		releaseTransferStream(budget)
+		_ = out.Close()
+		_ = root.Remove(rel)
+		return err
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		releaseTransferStream(budget)
+		_ = out.Close()
+		_ = root.Remove(rel)
+		return fmt.Errorf("download %s: %w", key, err)
+	}
+
+	if resp.StatusCode >= 400 {
+		_ = resp.Body.Close()
+		releaseTransferStream(budget)
+		_ = out.Close()
+		_ = root.Remove(rel)
+		return fmt.Errorf("download %s: HTTP %d", key, resp.StatusCode)
+	}
+
+	if resp.StatusCode == http.StatusOK {
+		err := writeSerialBody(out, resp.Body, size)
+		closeErr := out.Close()
+		_ = resp.Body.Close()
+		releaseTransferStream(budget)
+		if err == nil && closeErr != nil {
+			err = fmt.Errorf("close file %s: %w", key, closeErr)
+		}
+		if err != nil {
+			_ = root.Remove(rel)
+			return err
+		}
+		return nil
+	}
+
+	if resp.StatusCode != http.StatusPartialContent || !contentRangeMatches(resp.Header.Get("Content-Range"), first, size) {
+		_ = resp.Body.Close()
+		releaseTransferStream(budget)
+		_ = out.Close()
+		_ = root.Remove(rel)
+		return c.downloadFileSerial(ctx, id, root, key, size, budget)
+	}
+
+	completed := false
+	defer func() {
+		if !completed {
+			_ = out.Close()
+			_ = root.Remove(rel)
+		}
+	}()
+
+	results := make(chan error, len(parts))
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		results <- copyRangeResponse(out, resp, first, budget)
+	}()
+	for _, part := range parts[1:] {
+		wg.Add(1)
+		go func(part byteRange) {
+			defer wg.Done()
+			results <- c.downloadRangePart(rangeCtx, id, key, size, out, part, budget)
+		}(part)
+	}
+
+	var firstErr, unsupportedErr error
+	for range parts {
+		err := <-results
+		if err == nil {
+			continue
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if errors.Is(err, errRangeUnsupported) && unsupportedErr == nil {
+			unsupportedErr = err
+		}
+		cancelRanges()
+	}
+	wg.Wait()
+
+	if unsupportedErr != nil {
+		_ = out.Close()
+		_ = root.Remove(rel)
+		completed = true
+		return c.downloadFileSerial(ctx, id, root, key, size, budget)
+	}
+	if firstErr != nil {
+		return fmt.Errorf("download %s: %w", key, firstErr)
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("close file %s: %w", key, err)
+	}
+	completed = true
+	return nil
+}
+
+func (c *Client) downloadRangePart(ctx context.Context, id, key string, size int64, out *os.File, part byteRange, budget chan struct{}) error {
+	if err := acquireTransferStream(ctx, budget); err != nil {
+		return err
+	}
+	req, err := c.newFileContentRequest(ctx, id, key, formatByteRange(part))
+	if err != nil {
+		releaseTransferStream(budget)
+		return err
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		releaseTransferStream(budget)
+		return err
+	}
+	if resp.StatusCode != http.StatusPartialContent || !contentRangeMatches(resp.Header.Get("Content-Range"), part, size) {
+		_ = resp.Body.Close()
+		releaseTransferStream(budget)
+		return fmt.Errorf("%w for bytes %d-%d (HTTP %d, Content-Range %q)", errRangeUnsupported, part.start, part.end, resp.StatusCode, resp.Header.Get("Content-Range"))
+	}
+	return copyRangeResponse(out, resp, part, budget)
+}
+
+func copyRangeResponse(out *os.File, resp *http.Response, part byteRange, budget chan struct{}) error {
+	defer releaseTransferStream(budget)
+	defer func() { _ = resp.Body.Close() }()
+
+	want := part.end - part.start + 1
+	written, err := copyAt(out, io.LimitReader(resp.Body, want), part.start)
+	if err != nil {
+		return err
+	}
+	if written != want {
+		return fmt.Errorf("range bytes %d-%d wrote %d bytes, expected %d", part.start, part.end, written, want)
+	}
+	if _, err := io.CopyN(io.Discard, resp.Body, 1); err == nil {
+		return fmt.Errorf("range bytes %d-%d returned more than %d bytes", part.start, part.end, want)
+	} else if err != io.EOF {
+		return err
+	}
+	return nil
+}
+
+func writeSerialBody(out *os.File, body io.Reader, size int64) error {
+	if err := out.Truncate(0); err != nil {
+		return fmt.Errorf("truncate file: %w", err)
+	}
+	written, err := copySequential(out, body)
+	if err != nil {
+		return fmt.Errorf("write file: %w", err)
+	}
+	if written != size {
+		return fmt.Errorf("write file: wrote %d bytes, expected %d", written, size)
+	}
+	return nil
+}
+
+func copySequential(dst io.Writer, src io.Reader) (int64, error) {
+	bufp, ok := copyBufPool.Get().(*[]byte)
+	if !ok {
+		fresh := make([]byte, copyBufferSize)
+		bufp = &fresh
+	}
+	defer copyBufPool.Put(bufp)
+	return io.CopyBuffer(dst, src, *bufp)
+}
+
+func copyAt(dst io.WriterAt, src io.Reader, offset int64) (int64, error) {
+	bufp, ok := copyBufPool.Get().(*[]byte)
+	if !ok {
+		fresh := make([]byte, copyBufferSize)
+		bufp = &fresh
+	}
+	defer copyBufPool.Put(bufp)
+
+	var written int64
+	for {
+		n, readErr := src.Read(*bufp)
+		if n > 0 {
+			nw, writeErr := dst.WriteAt((*bufp)[:n], offset+written)
+			written += int64(nw)
+			if writeErr != nil {
+				return written, writeErr
+			}
+			if nw != n {
+				return written, io.ErrShortWrite
+			}
+		}
+		if readErr == io.EOF {
+			return written, nil
+		}
+		if readErr != nil {
+			return written, readErr
+		}
+	}
+}
+
+func createDownloadOutput(root *os.Root, key string) (*os.File, string, error) {
+	// os.Root operations reject any path escaping destdir, including
+	// through symlinks and ".." elements in hostile file keys.
+	rel := filepath.FromSlash(key)
+	if dir := filepath.Dir(rel); dir != "." {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return nil, rel, fmt.Errorf("create dir for %s: %w", key, err)
+		}
+	}
+	out, err := root.Create(rel)
+	if err != nil {
+		return nil, rel, fmt.Errorf("create file %s: %w", key, err)
+	}
+	return out, rel, nil
+}
+
+func (c *Client) newFileContentRequest(ctx context.Context, id, key, rangeHeader string) (*http.Request, error) {
+	downloadURL := fmt.Sprintf("%s/api/records/%s/files/%s/content", c.BaseURL, id, url.PathEscape(key))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("create request for %s: %w", key, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	// Zenodo's content endpoint returns 406 for "application/octet-stream";
+	// content negotiation only accepts the browser-style default.
+	req.Header.Set("Accept", "*/*")
+	if rangeHeader != "" {
+		req.Header.Set("Range", rangeHeader)
+	}
+	return req, nil
+}
+
+func acquireTransferStream(ctx context.Context, budget chan struct{}) error {
+	if budget == nil {
+		return nil
+	}
+	select {
+	case budget <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func releaseTransferStream(budget chan struct{}) {
+	if budget != nil {
+		<-budget
+	}
+}
+
+type byteRange struct {
+	start int64
+	end   int64
+}
+
+func splitByteRanges(size int64, streams int) []byteRange {
+	parts := make([]byteRange, 0, streams)
+	base := size / int64(streams)
+	extra := size % int64(streams)
+	start := int64(0)
+	for i := range streams {
+		length := base
+		if int64(i) < extra {
+			length++
+		}
+		end := start + length - 1
+		parts = append(parts, byteRange{start: start, end: end})
+		start = end + 1
+	}
+	return parts
+}
+
+func rangeStreamCount(size int64) int {
+	switch {
+	case size >= 32*1024*1024:
+		return 4
+	case size >= 16*1024*1024:
+		return 3
+	default:
+		return 2
+	}
+}
+
+func formatByteRange(part byteRange) string {
+	return fmt.Sprintf("bytes=%d-%d", part.start, part.end)
+}
+
+func contentRangeMatches(value string, part byteRange, total int64) bool {
+	unit, spec, ok := strings.Cut(value, " ")
+	if !ok || !strings.EqualFold(unit, "bytes") {
+		return false
+	}
+	bounds, totalText, ok := strings.Cut(spec, "/")
+	if !ok {
+		return false
+	}
+	startText, endText, ok := strings.Cut(bounds, "-")
+	if !ok {
+		return false
+	}
+	start, err := strconv.ParseInt(startText, 10, 64)
+	if err != nil {
+		return false
+	}
+	end, err := strconv.ParseInt(endText, 10, 64)
+	if err != nil {
+		return false
+	}
+	contentTotal, err := strconv.ParseInt(totalText, 10, 64)
+	if err != nil {
+		return false
+	}
+	return start == part.start && end == part.end && contentTotal == total
 }
