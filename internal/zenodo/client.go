@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -55,36 +56,56 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("API error (HTTP %d): %s", e.StatusCode, e.Message)
 }
 
+// requestOptions is the single bag of inputs the request executor needs;
+// every exported and internal entry point funnels into execute with one.
+type requestOptions struct {
+	method        string
+	path          string
+	accept        string
+	contentType   string
+	openBody      func() (io.ReadCloser, error)
+	contentLength int64
+	result        any
+}
+
 // Do is the public wrapper used by the api command.
 func (c *Client) Do(ctx context.Context, method, path string, body, result any) error {
-	return c.doMedia(ctx, method, EnsureLeadingSlash(path), "", "", body, result)
+	return c.doJSON(ctx, method, EnsureLeadingSlash(path), "", "", body, result)
 }
 
 // DoWithMedia is Do with Accept/Content-Type overrides (empty keeps application/json),
 // e.g. application/vnd.inveniordm.v1+json for the InvenioRDM schema.
 func (c *Client) DoWithMedia(ctx context.Context, method, path, accept, contentType string, body, result any) error {
-	return c.doMedia(ctx, method, EnsureLeadingSlash(path), accept, contentType, body, result)
+	return c.doJSON(ctx, method, EnsureLeadingSlash(path), accept, contentType, body, result)
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, result any) error {
-	return c.doMedia(ctx, method, path, "", "", body, result)
+	return c.doJSON(ctx, method, path, "", "", body, result)
 }
 
-func (c *Client) doMedia(ctx context.Context, method, path, accept, contentType string, body, result any) error {
-	if contentType == "" {
-		contentType = "application/json"
+func (c *Client) doJSON(ctx context.Context, method, path, accept, contentType string, body, result any) error {
+	opts := requestOptions{
+		method:        method,
+		path:          path,
+		accept:        accept,
+		contentType:   contentType,
+		contentLength: -1,
+		result:        result,
 	}
-	if body == nil {
-		return c.doRequestAccept(ctx, method, path, nil, contentType, accept, -1, result)
+	if opts.contentType == "" {
+		opts.contentType = "application/json"
 	}
-	bodyBytes, err := json.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("marshal body: %w", err)
+	if body != nil {
+		bodyBytes, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("marshal body: %w", err)
+		}
+		opts.openBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+		}
+		opts.contentLength = int64(len(bodyBytes))
 	}
-	openBody := func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(bodyBytes)), nil
-	}
-	return c.doRequestAccept(ctx, method, path, openBody, contentType, accept, int64(len(bodyBytes)), result)
+	return c.execute(ctx, &opts)
 }
 
 // doRequest calls openBody, when non-nil, once per attempt so a body reader closed
@@ -94,43 +115,71 @@ func (c *Client) doMedia(ctx context.Context, method, path, accept, contentType 
 // endpoints (e.g. file upload init fails with "_schema: No files to upload"),
 // so callers pass the real length whenever it is known.
 func (c *Client) doRequest(ctx context.Context, method, path string, openBody func() (io.ReadCloser, error), contentType string, contentLength int64, result any) error {
-	return c.doRequestAccept(ctx, method, path, openBody, contentType, "", contentLength, result)
+	return c.execute(ctx, &requestOptions{
+		method:        method,
+		path:          path,
+		contentType:   contentType,
+		openBody:      openBody,
+		contentLength: contentLength,
+		result:        result,
+	})
 }
 
-func (c *Client) doRequestAccept(ctx context.Context, method, path string, openBody func() (io.ReadCloser, error), contentType, accept string, contentLength int64, result any) error {
+// execute is the one deep retrying executor every request goes through.
+// It backs off exponentially between attempts, honors Retry-After on 429
+// (capped at 60s), retries transport errors and 5xx, and never retries
+// other 4xx responses.
+func (c *Client) execute(ctx context.Context, opts *requestOptions) error {
 	var lastErr error
+	timer := time.NewTimer(0)
+	if !timer.Stop() {
+		<-timer.C
+	}
+	defer timer.Stop()
+
+	wait := func(d time.Duration) error {
+		timer.Reset(d)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+
 	for attempt := 0; attempt <= c.Retries; attempt++ {
 		if attempt > 0 {
 			backoff := time.Duration(1<<uint(attempt-1)) * 100 * time.Millisecond
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(backoff):
+			if err := wait(backoff); err != nil {
+				return err
 			}
 		}
 
 		var reqBody io.ReadCloser
-		if openBody != nil {
+		if opts.openBody != nil {
 			var err error
-			reqBody, err = openBody()
+			reqBody, err = opts.openBody()
 			if err != nil {
 				return fmt.Errorf("open body: %w", err)
 			}
 		}
 
-		req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, reqBody)
+		req, err := http.NewRequestWithContext(ctx, opts.method, c.BaseURL+opts.path, reqBody)
 		if err != nil {
 			if reqBody != nil {
 				_ = reqBody.Close()
 			}
 			return fmt.Errorf("create request: %w", err)
 		}
-		c.setAuthHeaders(req, contentType)
-		if accept != "" {
-			req.Header.Set("Accept", accept)
+		c.setAuthHeaders(req, opts.contentType)
+		if opts.accept != "" {
+			req.Header.Set("Accept", opts.accept)
 		}
 		if reqBody != nil {
-			req.ContentLength = contentLength
+			req.ContentLength = opts.contentLength
 		}
 
 		resp, err := c.HTTPClient.Do(req)
@@ -140,7 +189,7 @@ func (c *Client) doRequestAccept(ctx context.Context, method, path string, openB
 		}
 
 		retryAfter := parseRetryAfter(resp)
-		err = c.handleResponse(resp, result)
+		err = c.handleResponse(resp, opts.result)
 		if err == nil {
 			return nil
 		}
@@ -150,10 +199,8 @@ func (c *Client) doRequestAccept(ctx context.Context, method, path string, openB
 		lastErr = err
 
 		if resp.StatusCode == 429 && retryAfter > 0 && attempt < c.Retries {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(retryAfter):
+			if err := wait(retryAfter); err != nil {
+				return err
 			}
 		}
 	}
@@ -161,15 +208,26 @@ func (c *Client) doRequestAccept(ctx context.Context, method, path string, openB
 	return lastErr
 }
 
+// parseRetryAfter reads a Retry-After header as integer seconds or an
+// HTTP-date, capped at 60 seconds.
 func parseRetryAfter(resp *http.Response) time.Duration {
-	secs, err := strconv.Atoi(resp.Header.Get("Retry-After"))
-	if err != nil {
+	header := resp.Header.Get("Retry-After")
+	if header == "" {
 		return 0
 	}
-	if wait := time.Duration(secs) * time.Second; wait < 60*time.Second {
-		return wait
+	var wait time.Duration
+	if secs, err := strconv.Atoi(header); err == nil {
+		wait = time.Duration(secs) * time.Second
+	} else if when, err := http.ParseTime(header); err == nil {
+		wait = time.Until(when)
 	}
-	return 60 * time.Second
+	if wait <= 0 {
+		return 0
+	}
+	if wait > 60*time.Second {
+		return 60 * time.Second
+	}
+	return wait
 }
 
 func (c *Client) setAuthHeaders(req *http.Request, contentType string) {
@@ -183,6 +241,8 @@ func (c *Client) setAuthHeaders(req *http.Request, contentType string) {
 		req.Header.Set("Content-Type", contentType)
 	}
 }
+
+var bodyBufPool = sync.Pool{New: func() any { return &bytes.Buffer{} }}
 
 func (c *Client) handleResponse(resp *http.Response, result any) error {
 	defer func() { _ = resp.Body.Close() }()
@@ -200,7 +260,24 @@ func (c *Client) handleResponse(resp *http.Response, result any) error {
 	}
 
 	if result != nil {
-		if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
+		// A pooled, pre-sized buffer plus Unmarshal allocates less than a
+		// streaming Decoder (which copies input into its own growing buffer)
+		// and less than ReadAll (which reallocates while it grows).
+		bufp, ok := bodyBufPool.Get().(*bytes.Buffer)
+		if !ok {
+			bufp = &bytes.Buffer{}
+		}
+		bufp.Reset()
+		if resp.ContentLength > 0 {
+			bufp.Grow(int(resp.ContentLength))
+		}
+		if _, err := bufp.ReadFrom(resp.Body); err != nil {
+			bodyBufPool.Put(bufp)
+			return fmt.Errorf("read response: %w", err)
+		}
+		err := json.Unmarshal(bufp.Bytes(), result)
+		bodyBufPool.Put(bufp)
+		if err != nil {
 			return fmt.Errorf("decode response: %w", err)
 		}
 		return nil
