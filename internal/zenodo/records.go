@@ -5,7 +5,98 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync"
 )
+
+// paginationWorkers bounds the parallel page fetches of listPagination.
+const paginationWorkers = 5
+
+// listPaginated fetches the first page of a paginated list endpoint, then
+// fans out the remaining pages across a bounded worker pool when the
+// reported total spans more hits than the first page returned. Pages are
+// merged back in exact page order and Hits.Total is preserved. When the
+// total is missing or invalid (zero, negative, or covered by the first
+// page), the single-page response is returned as-is.
+func (c *Client) listPaginated(ctx context.Context, basePath string) (SearchResponse, error) {
+	var first SearchResponse
+	if err := c.do(ctx, http.MethodGet, basePath, nil, &first); err != nil {
+		return first, err
+	}
+
+	total := first.Hits.Total
+	perPage := len(first.Hits.Hits)
+	if perPage == 0 || total <= perPage {
+		return first, nil
+	}
+	pages := (total + perPage - 1) / perPage
+
+	sep := "?size="
+	if strings.Contains(basePath, "?") {
+		sep = "&size="
+	}
+	pageURL := func(p int) string {
+		return fmt.Sprintf("%s%s%d&page=%d", basePath, sep, perPage, p)
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	pagesHits := make([][]Record, pages)
+	pagesHits[0] = first.Hits.Hits
+
+	jobs := make(chan int)
+	errCh := make(chan error, 1)
+	var wg sync.WaitGroup
+	workers := min(paginationWorkers, pages-1)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for p := range jobs {
+				var sr SearchResponse
+				if err := c.do(ctx, http.MethodGet, pageURL(p), nil, &sr); err != nil {
+					select {
+					case errCh <- err:
+					default:
+					}
+					cancel()
+					return
+				}
+				pagesHits[p-1] = sr.Hits.Hits
+			}
+		}()
+	}
+
+fed:
+	for p := 2; p <= pages; p++ {
+		select {
+		case jobs <- p:
+		case <-ctx.Done():
+			break fed
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	select {
+	case err := <-errCh:
+		return SearchResponse{}, err
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return SearchResponse{}, err
+	}
+
+	merged := first
+	hits := make([]Record, 0, total)
+	for _, pageHits := range pagesHits {
+		hits = append(hits, pageHits...)
+	}
+	merged.Hits.Hits = hits
+	merged.Hits.Total = total
+	return merged, nil
+}
 
 // doRecord performs a request expecting a single Record in the response.
 func (c *Client) doRecord(ctx context.Context, method, path string, body any) (*Record, error) {
@@ -16,11 +107,10 @@ func (c *Client) doRecord(ctx context.Context, method, path string, body any) (*
 	return &rec, nil
 }
 
-// ListRecords returns records owned by the authenticated user.
+// ListRecords returns records owned by the authenticated user, fetching
+// all pages in parallel when the total spans multiple pages.
 func (c *Client) ListRecords(ctx context.Context) (SearchResponse, error) {
-	var resp SearchResponse
-	err := c.do(ctx, http.MethodGet, "/api/user/records", nil, &resp)
-	return resp, err
+	return c.listPaginated(ctx, "/api/user/records")
 }
 
 // SearchRecords searches public records with the given query string.
@@ -61,11 +151,10 @@ func (c *Client) NewVersion(ctx context.Context, id string) (*Record, error) {
 	return c.doRecord(ctx, http.MethodPost, "/api/records/"+id+"/versions", nil)
 }
 
-// ListVersions returns all versions of a record.
+// ListVersions returns all versions of a record, fetching all pages in
+// parallel when the total spans multiple pages.
 func (c *Client) ListVersions(ctx context.Context, id string) (SearchResponse, error) {
-	var resp SearchResponse
-	err := c.do(ctx, http.MethodGet, "/api/records/"+id+"/versions", nil, &resp)
-	return resp, err
+	return c.listPaginated(ctx, "/api/records/"+id+"/versions")
 }
 
 // ReserveDOI reserves a DOI for a draft record.
