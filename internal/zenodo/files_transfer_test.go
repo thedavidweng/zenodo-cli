@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -208,6 +209,109 @@ func TestDownloadLargeFileCorruptRangeCleansOutput(t *testing.T) {
 				t.Fatalf("corrupt large file should be removed, stat error = %v", err)
 			}
 		})
+	}
+}
+
+func TestDownloadLargeFileProbeErrorPreservesExisting(t *testing.T) {
+	const size = 8 * 1024 * 1024
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/content") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":"1","status":"published","metadata":{"title":"t"},"files":[{"key":"large.bin","size":%d}]}`, size)
+	}))
+	t.Cleanup(srv.Close)
+
+	destDir := t.TempDir()
+	target := filepath.Join(destDir, "large.bin")
+	oldContent := []byte("existing download")
+	if err := os.WriteFile(target, oldContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(srv.URL, "token")
+	client.Retries = 0
+	if err := client.DownloadRecord(context.Background(), "1", destDir); err == nil {
+		t.Fatal("expected download error")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read existing download: %v", err)
+	}
+	if !bytes.Equal(got, oldContent) {
+		t.Fatal("failed probe replaced existing download")
+	}
+}
+
+func TestDownloadLargeFileFallbackPreservesHardLinkedFile(t *testing.T) {
+	content := deterministicTestContent()
+	srv, _, _ := newRangeTestServer(t, content, rangeServerMismatchesRanges)
+	destDir := t.TempDir()
+	linkedPath := filepath.Join(destDir, "linked.bin")
+	target := filepath.Join(destDir, "large.bin")
+	oldContent := []byte("existing hard-linked content")
+	if err := os.WriteFile(linkedPath, oldContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(linkedPath, target); err != nil {
+		t.Fatalf("create hard link: %v", err)
+	}
+
+	client := NewClient(srv.URL, "token")
+	if err := client.DownloadRecord(context.Background(), "1", destDir); err != nil {
+		t.Fatalf("DownloadRecord: %v", err)
+	}
+	gotLinked, err := os.ReadFile(linkedPath)
+	if err != nil {
+		t.Fatalf("read hard-linked file: %v", err)
+	}
+	if !bytes.Equal(gotLinked, oldContent) {
+		t.Fatal("fallback modified another hard link to the original file")
+	}
+	gotTarget, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read download: %v", err)
+	}
+	if !bytes.Equal(gotTarget, content) {
+		t.Fatal("downloaded content differs from source")
+	}
+}
+
+func TestDownloadLargeFileFallbackPreservesSymlinkTarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires additional Windows privileges")
+	}
+	content := deterministicTestContent()
+	srv, _, _ := newRangeTestServer(t, content, rangeServerMismatchesRanges)
+	destDir := t.TempDir()
+	linkedPath := filepath.Join(destDir, "linked.bin")
+	target := filepath.Join(destDir, "large.bin")
+	oldContent := []byte("existing symlinked content")
+	if err := os.WriteFile(linkedPath, oldContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("linked.bin", target); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	client := NewClient(srv.URL, "token")
+	if err := client.DownloadRecord(context.Background(), "1", destDir); err != nil {
+		t.Fatalf("DownloadRecord: %v", err)
+	}
+	gotLinked, err := os.ReadFile(linkedPath)
+	if err != nil {
+		t.Fatalf("read symlink target: %v", err)
+	}
+	if !bytes.Equal(gotLinked, oldContent) {
+		t.Fatal("fallback modified the original symlink target")
+	}
+	gotTarget, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read download: %v", err)
+	}
+	if !bytes.Equal(gotTarget, content) {
+		t.Fatal("downloaded content differs from source")
 	}
 }
 

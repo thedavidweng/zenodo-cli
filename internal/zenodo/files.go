@@ -2,6 +2,7 @@ package zenodo
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -191,114 +192,99 @@ func (c *Client) downloadFileSerial(ctx context.Context, id string, root *os.Roo
 		return fmt.Errorf("download %s: HTTP %d", key, resp.StatusCode)
 	}
 
-	out, rel, err := createDownloadOutput(root, key)
+	out, err := createDownloadOutput(root, key)
 	if err != nil {
 		return err
 	}
-	written, copyErr := copySequential(out, resp.Body)
-	closeErr := out.Close()
+	written, copyErr := copySequential(out.file, resp.Body)
 	if copyErr != nil {
-		_ = root.Remove(rel)
+		out.abort(root)
 		return fmt.Errorf("write file %s: %w", key, copyErr)
 	}
-	if closeErr != nil {
-		_ = root.Remove(rel)
-		return fmt.Errorf("close file %s: %w", key, closeErr)
-	}
 	if size >= 0 && written != size {
-		_ = root.Remove(rel)
+		out.abort(root)
 		return fmt.Errorf("write file %s: wrote %d bytes, expected %d", key, written, size)
 	}
-	return nil
+	return out.commit(root, key)
 }
 
 func (c *Client) downloadFileRanged(ctx context.Context, id string, root *os.Root, key string, size int64, budget chan struct{}) error {
-	out, rel, err := createDownloadOutput(root, key)
-	if err != nil {
-		return err
-	}
-	if err := out.Truncate(size); err != nil {
-		_ = out.Close()
-		_ = root.Remove(rel)
-		return fmt.Errorf("allocate file %s: %w", key, err)
-	}
-
 	parts := splitByteRanges(size, rangeStreamCount(size))
 	first := parts[0]
 	rangeCtx, cancelRanges := context.WithCancel(ctx)
 	defer cancelRanges()
 
 	if err := acquireTransferStream(rangeCtx, budget); err != nil {
-		_ = out.Close()
-		_ = root.Remove(rel)
 		return fmt.Errorf("download %s: %w", key, err)
 	}
 	req, err := c.newFileContentRequest(rangeCtx, id, key, formatByteRange(first))
 	if err != nil {
 		releaseTransferStream(budget)
-		_ = out.Close()
-		_ = root.Remove(rel)
 		return err
 	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		releaseTransferStream(budget)
-		_ = out.Close()
-		_ = root.Remove(rel)
 		return fmt.Errorf("download %s: %w", key, err)
 	}
 
 	if resp.StatusCode >= 400 {
 		_ = resp.Body.Close()
 		releaseTransferStream(budget)
-		_ = out.Close()
-		_ = root.Remove(rel)
 		return fmt.Errorf("download %s: HTTP %d", key, resp.StatusCode)
 	}
 
 	if resp.StatusCode == http.StatusOK {
-		err := writeSerialBody(out, resp.Body, size)
-		closeErr := out.Close()
-		_ = resp.Body.Close()
-		releaseTransferStream(budget)
-		if err == nil && closeErr != nil {
-			err = fmt.Errorf("close file %s: %w", key, closeErr)
-		}
+		out, err := createDownloadOutput(root, key)
 		if err != nil {
-			_ = root.Remove(rel)
+			_ = resp.Body.Close()
+			releaseTransferStream(budget)
 			return err
 		}
-		return nil
+		err = writeSerialBody(out.file, resp.Body, size)
+		_ = resp.Body.Close()
+		releaseTransferStream(budget)
+		if err != nil {
+			out.abort(root)
+			return err
+		}
+		return out.commit(root, key)
 	}
 
 	if resp.StatusCode != http.StatusPartialContent || !contentRangeMatches(resp.Header.Get("Content-Range"), first, size) {
 		_ = resp.Body.Close()
 		releaseTransferStream(budget)
-		_ = out.Close()
-		_ = root.Remove(rel)
 		return c.downloadFileSerial(ctx, id, root, key, size, budget)
 	}
 
+	out, err := createDownloadOutput(root, key)
+	if err != nil {
+		_ = resp.Body.Close()
+		releaseTransferStream(budget)
+		return err
+	}
 	completed := false
 	defer func() {
 		if !completed {
-			_ = out.Close()
-			_ = root.Remove(rel)
+			out.abort(root)
 		}
 	}()
+	if err := out.file.Truncate(size); err != nil {
+		return fmt.Errorf("allocate file %s: %w", key, err)
+	}
 
 	results := make(chan error, len(parts))
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		results <- copyRangeResponse(out, resp, first, budget)
+		results <- copyRangeResponse(out.file, resp, first, budget)
 	}()
 	for _, part := range parts[1:] {
 		wg.Add(1)
 		go func(part byteRange) {
 			defer wg.Done()
-			results <- c.downloadRangePart(rangeCtx, id, key, size, out, part, budget)
+			results <- c.downloadRangePart(rangeCtx, id, key, size, out.file, part, budget)
 		}(part)
 	}
 
@@ -319,16 +305,15 @@ func (c *Client) downloadFileRanged(ctx context.Context, id string, root *os.Roo
 	wg.Wait()
 
 	if unsupportedErr != nil {
-		_ = out.Close()
-		_ = root.Remove(rel)
+		out.abort(root)
 		completed = true
 		return c.downloadFileSerial(ctx, id, root, key, size, budget)
 	}
 	if firstErr != nil {
 		return fmt.Errorf("download %s: %w", key, firstErr)
 	}
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("close file %s: %w", key, err)
+	if err := out.commit(root, key); err != nil {
+		return err
 	}
 	completed = true
 	return nil
@@ -430,20 +415,65 @@ func copyAt(dst io.WriterAt, src io.Reader, offset int64) (int64, error) {
 	}
 }
 
-func createDownloadOutput(root *os.Root, key string) (*os.File, string, error) {
+type downloadOutput struct {
+	file     *os.File
+	tempRel  string
+	finalRel string
+	closed   bool
+}
+
+func createDownloadOutput(root *os.Root, key string) (*downloadOutput, error) {
 	// os.Root operations reject any path escaping destdir, including
 	// through symlinks and ".." elements in hostile file keys.
 	rel := filepath.FromSlash(key)
-	if dir := filepath.Dir(rel); dir != "." {
+	dir := filepath.Dir(rel)
+	if dir != "." {
 		if err := root.MkdirAll(dir, 0o755); err != nil {
-			return nil, rel, fmt.Errorf("create dir for %s: %w", key, err)
+			return nil, fmt.Errorf("create dir for %s: %w", key, err)
 		}
 	}
-	out, err := root.Create(rel)
-	if err != nil {
-		return nil, rel, fmt.Errorf("create file %s: %w", key, err)
+
+	for range 10 {
+		randomBytes := make([]byte, 8)
+		if _, err := rand.Read(randomBytes); err != nil {
+			return nil, fmt.Errorf("create temporary name for %s: %w", key, err)
+		}
+		tempRel := filepath.Join(dir, fmt.Sprintf(".zenodo-download-%x", randomBytes))
+		file, err := root.OpenFile(tempRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("create temporary file for %s: %w", key, err)
+		}
+		return &downloadOutput{file: file, tempRel: tempRel, finalRel: rel}, nil
 	}
-	return out, rel, nil
+	return nil, fmt.Errorf("create temporary file for %s: too many name collisions", key)
+}
+
+func (out *downloadOutput) close() error {
+	if out.closed {
+		return nil
+	}
+	out.closed = true
+	return out.file.Close()
+}
+
+func (out *downloadOutput) abort(root *os.Root) {
+	_ = out.close()
+	_ = root.Remove(out.tempRel)
+}
+
+func (out *downloadOutput) commit(root *os.Root, key string) error {
+	if err := out.close(); err != nil {
+		out.abort(root)
+		return fmt.Errorf("close file %s: %w", key, err)
+	}
+	if err := root.Rename(out.tempRel, out.finalRel); err != nil {
+		out.abort(root)
+		return fmt.Errorf("rename file %s: %w", key, err)
+	}
+	return nil
 }
 
 func (c *Client) newFileContentRequest(ctx context.Context, id, key, rangeHeader string) (*http.Request, error) {
