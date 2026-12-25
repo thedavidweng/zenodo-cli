@@ -41,6 +41,39 @@ type Meta struct {
 	Warnings      []string `json:"warnings,omitempty"`
 }
 
+// FullEnvelope is the --full rendering of Envelope: no omitempty, so every
+// field is always present in the output.
+type FullEnvelope struct {
+	OK    bool       `json:"ok"`
+	Data  any        `json:"data"`
+	Error *ErrorBody `json:"error"`
+	Meta  FullMeta   `json:"meta"`
+}
+
+type FullMeta struct {
+	Command       string   `json:"command"`
+	Profile       string   `json:"profile"`
+	DurationMS    int64    `json:"duration_ms"`
+	SchemaVersion string   `json:"schema_version"`
+	RequestID     string   `json:"request_id"`
+	Warnings      []string `json:"warnings"`
+}
+
+func (m *Meta) Full() FullMeta {
+	warnings := m.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+	return FullMeta{
+		Command:       m.Command,
+		Profile:       m.Profile,
+		DurationMS:    m.DurationMS,
+		SchemaVersion: m.SchemaVersion,
+		RequestID:     m.RequestID,
+		Warnings:      warnings,
+	}
+}
+
 func ExitCode(code string) int {
 	switch code {
 	case ErrValidationFailed:
