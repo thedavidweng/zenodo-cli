@@ -437,7 +437,7 @@ func createDownloadOutput(root *os.Root, key string) (*downloadOutput, error) {
 
 	var mode os.FileMode
 	preserveMode := false
-	if info, err := root.Stat(rel); err == nil && info.Mode().IsRegular() {
+	if info, err := root.Lstat(rel); err == nil && info.Mode().IsRegular() {
 		mode = info.Mode().Perm()
 		if mode&0o222 == 0 {
 			return nil, fmt.Errorf("replace read-only file %s: file is not writable", key)

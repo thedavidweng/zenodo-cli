@@ -366,6 +366,42 @@ func TestDownloadRedownloadRejectsReadOnlyFile(t *testing.T) {
 	}
 }
 
+func TestDownloadRedownloadIgnoresSymlinkTargetPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires additional Windows privileges")
+	}
+	content := deterministicTestContent()
+	srv, _, _ := newRangeTestServer(t, content, rangeServerHonorsRanges)
+	destDir := t.TempDir()
+	linkedPath := filepath.Join(destDir, "linked.bin")
+	target := filepath.Join(destDir, "large.bin")
+	if err := os.WriteFile(linkedPath, []byte("protected target"), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("linked.bin", target); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	client := NewClient(srv.URL, "token")
+	if err := client.DownloadRecord(context.Background(), "1", destDir); err != nil {
+		t.Fatalf("DownloadRecord: %v", err)
+	}
+	gotLinked, err := os.ReadFile(linkedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotLinked) != "protected target" {
+		t.Fatal("download modified the symlink target")
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o111 != 0 {
+		t.Fatalf("replacement inherited execute permissions from symlink target: %o", info.Mode().Perm())
+	}
+}
+
 func TestDownloadSmallFileDoesNotRequestRange(t *testing.T) {
 	content := []byte("small file")
 	srv, capture, _ := newRangeTestServer(t, content, rangeServerHonorsRanges)
