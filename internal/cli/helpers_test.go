@@ -359,3 +359,36 @@ func TestInvocationConfigResolverLoadsOnce(t *testing.T) {
 		t.Fatal("resolver reloaded config instead of reusing invocation-scoped config")
 	}
 }
+
+func TestWithPublicClientReportsCredentialError(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	cfgContent := `current_profile: test
+profiles:
+  test:
+    token: "env:ZENODO_TEST_MISSING_PUBLIC_TOKEN"
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	_ = os.Unsetenv("ZENODO_TEST_MISSING_PUBLIC_TOKEN")
+
+	wrapped := withPublicClient("test.public", func(ctx *CmdContext) error {
+		t.Fatal("handler should not run when credentials cannot resolve")
+		return nil
+	})
+	cmd := &cobra.Command{Use: "test"}
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetContext(WithAppContext(context.Background(), &AppContext{
+		ConfigFile: cfgPath,
+		Profile:    "test",
+		StartedAt:  time.Now(),
+		RequestID:  "test",
+	}))
+
+	if err := wrapped(cmd, nil); err == nil {
+		t.Fatal("expected credential resolution error")
+	}
+}

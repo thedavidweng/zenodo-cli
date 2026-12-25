@@ -69,7 +69,10 @@ func withPublicClient(command string, fn CmdFunc) func(cmd *cobra.Command, args 
 		r := newRenderer(app, cmd)
 		meta := metaInput(app, command)
 
-		client, _ := getClientForContext(cmd.Context(), app, false)
+		client, err := getClientForContext(cmd.Context(), app, false)
+		if err != nil {
+			return r.Failure(meta, output.Errorf(model.ErrConfig, "%v", err))
+		}
 		return fn(&CmdContext{App: app, Cmd: cmd, Args: args, Client: client, R: r, Meta: meta, Gate: newGate(app, &r, meta)})
 	}
 }
