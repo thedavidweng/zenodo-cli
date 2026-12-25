@@ -173,6 +173,14 @@ func (c *Client) downloadFileWithSize(ctx context.Context, id string, root *os.R
 }
 
 func (c *Client) downloadFileSerial(ctx context.Context, id string, root *os.Root, key string, size int64, budget chan struct{}) error {
+	return c.downloadFileSerialMode(ctx, id, root, key, size, budget, false)
+}
+
+func (c *Client) downloadFileSerialStaged(ctx context.Context, id string, root *os.Root, key string, size int64, budget chan struct{}) error {
+	return c.downloadFileSerialMode(ctx, id, root, key, size, budget, true)
+}
+
+func (c *Client) downloadFileSerialMode(ctx context.Context, id string, root *os.Root, key string, size int64, budget chan struct{}, staged bool) error {
 	if err := acquireTransferStream(ctx, budget); err != nil {
 		return fmt.Errorf("download %s: %w", key, err)
 	}
@@ -192,20 +200,42 @@ func (c *Client) downloadFileSerial(ctx context.Context, id string, root *os.Roo
 		return fmt.Errorf("download %s: HTTP %d", key, resp.StatusCode)
 	}
 
-	out, err := createDownloadOutput(root, key)
+	if staged {
+		out, err := createDownloadOutput(root, key)
+		if err != nil {
+			return err
+		}
+		written, copyErr := copySequential(out.file, resp.Body)
+		if copyErr != nil {
+			out.abort(root)
+			return fmt.Errorf("write file %s: %w", key, copyErr)
+		}
+		if size >= 0 && written != size {
+			out.abort(root)
+			return fmt.Errorf("write file %s: wrote %d bytes, expected %d", key, written, size)
+		}
+		return out.commit(root, key)
+	}
+
+	out, rel, err := createDirectDownloadOutput(root, key)
 	if err != nil {
 		return err
 	}
-	written, copyErr := copySequential(out.file, resp.Body)
+	written, copyErr := copySequential(out, resp.Body)
+	closeErr := out.Close()
 	if copyErr != nil {
-		out.abort(root)
+		_ = root.Remove(rel)
 		return fmt.Errorf("write file %s: %w", key, copyErr)
 	}
+	if closeErr != nil {
+		_ = root.Remove(rel)
+		return fmt.Errorf("close file %s: %w", key, closeErr)
+	}
 	if size >= 0 && written != size {
-		out.abort(root)
+		_ = root.Remove(rel)
 		return fmt.Errorf("write file %s: wrote %d bytes, expected %d", key, written, size)
 	}
-	return out.commit(root, key)
+	return nil
 }
 
 func (c *Client) downloadFileRanged(ctx context.Context, id string, root *os.Root, key string, size int64, budget chan struct{}) error {
@@ -254,7 +284,7 @@ func (c *Client) downloadFileRanged(ctx context.Context, id string, root *os.Roo
 	if resp.StatusCode != http.StatusPartialContent || !contentRangeMatches(resp.Header.Get("Content-Range"), first, size) {
 		_ = resp.Body.Close()
 		releaseTransferStream(budget)
-		return c.downloadFileSerial(ctx, id, root, key, size, budget)
+		return c.downloadFileSerialStaged(ctx, id, root, key, size, budget)
 	}
 
 	out, err := createDownloadOutput(root, key)
@@ -307,7 +337,7 @@ func (c *Client) downloadFileRanged(ctx context.Context, id string, root *os.Roo
 	if unsupportedErr != nil {
 		out.abort(root)
 		completed = true
-		return c.downloadFileSerial(ctx, id, root, key, size, budget)
+		return c.downloadFileSerialStaged(ctx, id, root, key, size, budget)
 	}
 	if firstErr != nil {
 		return fmt.Errorf("download %s: %w", key, firstErr)
@@ -413,6 +443,20 @@ func copyAt(dst io.WriterAt, src io.Reader, offset int64) (int64, error) {
 			return written, readErr
 		}
 	}
+}
+
+func createDirectDownloadOutput(root *os.Root, key string) (*os.File, string, error) {
+	rel := filepath.FromSlash(key)
+	if dir := filepath.Dir(rel); dir != "." {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return nil, "", fmt.Errorf("create dir for %s: %w", key, err)
+		}
+	}
+	out, err := root.Create(rel)
+	if err != nil {
+		return nil, "", fmt.Errorf("create file %s: %w", key, err)
+	}
+	return out, rel, nil
 }
 
 type downloadOutput struct {
