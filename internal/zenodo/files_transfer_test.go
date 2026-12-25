@@ -315,6 +315,57 @@ func TestDownloadLargeFileFallbackPreservesSymlinkTarget(t *testing.T) {
 	}
 }
 
+func TestDownloadRedownloadPreservesExecutePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not preserve Unix execute permission bits")
+	}
+	content := deterministicTestContent()
+	srv, _, _ := newRangeTestServer(t, content, rangeServerHonorsRanges)
+	destDir := t.TempDir()
+	target := filepath.Join(destDir, "large.bin")
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	client := NewClient(srv.URL, "token")
+	if err := client.DownloadRecord(context.Background(), "1", destDir); err != nil {
+		t.Fatalf("DownloadRecord: %v", err)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Fatalf("download mode = %o, want 755", got)
+	}
+}
+
+func TestDownloadRedownloadRejectsReadOnlyFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows read-only file replacement semantics differ")
+	}
+	content := deterministicTestContent()
+	srv, _, _ := newRangeTestServer(t, content, rangeServerHonorsRanges)
+	destDir := t.TempDir()
+	target := filepath.Join(destDir, "large.bin")
+	oldContent := []byte("protected download")
+	if err := os.WriteFile(target, oldContent, 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	client := NewClient(srv.URL, "token")
+	if err := client.DownloadRecord(context.Background(), "1", destDir); err == nil {
+		t.Fatal("expected read-only replacement error")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read protected download: %v", err)
+	}
+	if !bytes.Equal(got, oldContent) {
+		t.Fatal("read-only download was replaced")
+	}
+}
+
 func TestDownloadSmallFileDoesNotRequestRange(t *testing.T) {
 	content := []byte("small file")
 	srv, capture, _ := newRangeTestServer(t, content, rangeServerHonorsRanges)

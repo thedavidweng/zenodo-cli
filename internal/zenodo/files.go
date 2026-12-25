@@ -416,10 +416,12 @@ func copyAt(dst io.WriterAt, src io.Reader, offset int64) (int64, error) {
 }
 
 type downloadOutput struct {
-	file     *os.File
-	tempRel  string
-	finalRel string
-	closed   bool
+	file         *os.File
+	tempRel      string
+	finalRel     string
+	mode         os.FileMode
+	preserveMode bool
+	closed       bool
 }
 
 func createDownloadOutput(root *os.Root, key string) (*downloadOutput, error) {
@@ -431,6 +433,18 @@ func createDownloadOutput(root *os.Root, key string) (*downloadOutput, error) {
 		if err := root.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("create dir for %s: %w", key, err)
 		}
+	}
+
+	var mode os.FileMode
+	preserveMode := false
+	if info, err := root.Stat(rel); err == nil && info.Mode().IsRegular() {
+		mode = info.Mode().Perm()
+		if mode&0o222 == 0 {
+			return nil, fmt.Errorf("replace read-only file %s: file is not writable", key)
+		}
+		preserveMode = true
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("inspect existing file %s: %w", key, err)
 	}
 
 	for range 10 {
@@ -446,7 +460,7 @@ func createDownloadOutput(root *os.Root, key string) (*downloadOutput, error) {
 		if err != nil {
 			return nil, fmt.Errorf("create temporary file for %s: %w", key, err)
 		}
-		return &downloadOutput{file: file, tempRel: tempRel, finalRel: rel}, nil
+		return &downloadOutput{file: file, tempRel: tempRel, finalRel: rel, mode: mode, preserveMode: preserveMode}, nil
 	}
 	return nil, fmt.Errorf("create temporary file for %s: too many name collisions", key)
 }
@@ -465,6 +479,12 @@ func (out *downloadOutput) abort(root *os.Root) {
 }
 
 func (out *downloadOutput) commit(root *os.Root, key string) error {
+	if out.preserveMode {
+		if err := out.file.Chmod(out.mode); err != nil {
+			out.abort(root)
+			return fmt.Errorf("chmod file %s: %w", key, err)
+		}
+	}
 	if err := out.close(); err != nil {
 		out.abort(root)
 		return fmt.Errorf("close file %s: %w", key, err)
