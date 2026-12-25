@@ -38,6 +38,7 @@ func newRootCmd() *cobra.Command {
 			}
 
 			ctx := WithAppContext(cmd.Context(), app)
+			ctx = withInvocationConfigResolver(ctx, app)
 			cmd.SetContext(ctx)
 			return nil
 		},
