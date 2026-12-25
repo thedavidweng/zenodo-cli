@@ -93,7 +93,11 @@ func ResolveClientConfig(configFile, profileName string, sandbox, requireProfile
 		}
 		return fallbackCredentials(sandbox), nil
 	}
+	return ResolveClientConfigFromConfig(cfg, profileName, sandbox, requireProfile)
+}
 
+// ResolveClientConfigFromConfig resolves credentials from an already loaded config.
+func ResolveClientConfigFromConfig(cfg *Config, profileName string, sandbox, requireProfile bool) (Credentials, error) {
 	profile, err := cfg.GetProfile(profileName)
 	if err != nil {
 		if requireProfile {
@@ -106,16 +110,19 @@ func ResolveClientConfig(configFile, profileName string, sandbox, requireProfile
 	if err != nil {
 		return Credentials{}, err
 	}
+	return ApplySandboxOverride(creds, sandbox), nil
+}
 
-	// CLI sandbox override only swaps when base URL is the default.
+// ApplySandboxOverride applies the CLI sandbox flag. It only swaps the base URL
+// when it is the default production URL.
+func ApplySandboxOverride(creds Credentials, sandbox bool) Credentials {
 	if sandbox {
 		creds.Sandbox = true
 		if creds.BaseURL == DefaultBaseURL {
 			creds.BaseURL = DefaultSandboxBaseURL
 		}
 	}
-
-	return creds, nil
+	return creds
 }
 
 func fallbackCredentials(sandbox bool) Credentials {

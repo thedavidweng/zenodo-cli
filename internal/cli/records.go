@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"time"
 
@@ -26,17 +28,6 @@ func renderRecordHits(ctx *CmdContext, hits zenodo.HitsList, totalSuffix string)
 		}
 		ctx.R.Human("\nTotal: %d%s\n", hits.Total, totalSuffix)
 	})
-}
-
-func runGatedAction(ctx *CmdContext, tier RiskTier, plan Plan, fn func() error) error {
-	proceed, err := ctx.Gate.Allow(tier, plan)
-	if err != nil {
-		return err
-	}
-	if !proceed {
-		return nil
-	}
-	return fn()
 }
 
 var recordsListCmd = &cobra.Command{
@@ -118,12 +109,12 @@ Tries to fetch the draft first; if none exists, falls back to the published reco
 	Args: cobra.ExactArgs(1),
 	RunE: withAuth("records.show", func(ctx *CmdContext) error {
 		id := ctx.Args[0]
-		rec, err := ctx.Client.GetDraft(ctx.Cmd.Context(), id)
+		rec, err := raceDraftPublishedRead(ctx.Cmd.Context(),
+			func(callCtx context.Context) (*zenodo.Record, error) { return ctx.Client.GetDraft(callCtx, id) },
+			func(callCtx context.Context) (*zenodo.Record, error) { return ctx.Client.GetRecord(callCtx, id) },
+		)
 		if err != nil {
-			rec, err = ctx.Client.GetRecord(ctx.Cmd.Context(), id)
-			if err != nil {
-				return ctx.R.Failure(ctx.Meta, apiError(err))
-			}
+			return ctx.R.Failure(ctx.Meta, apiError(err))
 		}
 		return ctx.R.Render(ctx.Meta, rec, func() {
 			ctx.R.Human("ID:          %s\n", rec.ID)
@@ -146,19 +137,11 @@ Requires --confirm because this operation is irreversible.`,
 	Args:    cobra.ExactArgs(1),
 	RunE: withAuth("records.delete", func(ctx *CmdContext) error {
 		id := ctx.Args[0]
-		return runGatedAction(ctx, RiskHighWrite, Plan{
-			Action:    "delete_draft",
-			HumanMsg:  "Would delete draft %s\n",
-			HumanArgs: []any{id},
-			Data:      map[string]any{"id": id},
-		}, func() error {
-			if err := ctx.Client.DeleteDraft(ctx.Cmd.Context(), id); err != nil {
-				return ctx.R.Failure(ctx.Meta, apiError(err))
-			}
-			return ctx.R.Render(ctx.Meta, map[string]any{"deleted": id}, func() {
-				ctx.R.Human("Deleted draft %s\n", id)
-			})
-		})
+		return runGatedErrorAction(ctx, RiskHighWrite, Plan{
+			Action: "delete_draft", HumanMsg: "Would delete draft %s\n", HumanArgs: []any{id}, Data: map[string]any{"id": id},
+		}, func(callCtx context.Context) error {
+			return ctx.Client.DeleteDraft(callCtx, id)
+		}, map[string]any{"deleted": id}, humanf(ctx, "Deleted draft %s\n", id))
 	}),
 }
 
@@ -171,20 +154,8 @@ This is irreversible. Once published, a record cannot be unpublished or deleted.
 	Example: "  zenodo records publish 12345 --confirm",
 	Args:    cobra.ExactArgs(1),
 	RunE: withAuth("records.publish", func(ctx *CmdContext) error {
-		id := ctx.Args[0]
-		return runGatedAction(ctx, RiskHighWrite, Plan{
-			Action:    "publish_draft",
-			HumanMsg:  "Would publish draft %s (irreversible)\n",
-			HumanArgs: []any{id},
-			Data:      map[string]any{"id": id},
-		}, func() error {
-			rec, err := ctx.Client.PublishDraft(ctx.Cmd.Context(), id)
-			if err != nil {
-				return ctx.R.Failure(ctx.Meta, apiError(err))
-			}
-			return ctx.R.Render(ctx.Meta, rec, func() {
-				ctx.R.Human("Published %s: %s\n", rec.ID, rec.Metadata.Title)
-			})
+		return runRecordMutation(ctx, RiskHighWrite, "publish_draft", "Would publish draft %s (irreversible)\n", ctx.Client.PublishDraft, func(id string, rec *zenodo.Record) string {
+			return fmt.Sprintf("Published %s: %s\n", rec.ID, rec.Metadata.Title)
 		})
 	}),
 }
@@ -199,20 +170,8 @@ modify it and publish it as a new version.`,
 	Example: "  zenodo records new-version 12345",
 	Args:    cobra.ExactArgs(1),
 	RunE: withAuth("records.new-version", func(ctx *CmdContext) error {
-		id := ctx.Args[0]
-		return runGatedAction(ctx, RiskMediumWrite, Plan{
-			Action:    "new_version",
-			HumanMsg:  "Would create new version draft from %s\n",
-			HumanArgs: []any{id},
-			Data:      map[string]any{"id": id},
-		}, func() error {
-			rec, err := ctx.Client.NewVersion(ctx.Cmd.Context(), id)
-			if err != nil {
-				return ctx.R.Failure(ctx.Meta, apiError(err))
-			}
-			return ctx.R.Render(ctx.Meta, rec, func() {
-				ctx.R.Human("Created new version %s (from %s)\n", rec.ID, id)
-			})
+		return runRecordMutation(ctx, RiskMediumWrite, "new_version", "Would create new version draft from %s\n", ctx.Client.NewVersion, func(id string, rec *zenodo.Record) string {
+			return fmt.Sprintf("Created new version %s (from %s)\n", rec.ID, id)
 		})
 	}),
 }
@@ -243,20 +202,8 @@ The reserved DOI can be cited immediately, even before the record is published.`
 	Example: "  zenodo records reserve-doi 12345",
 	Args:    cobra.ExactArgs(1),
 	RunE: withAuth("records.reserve-doi", func(ctx *CmdContext) error {
-		id := ctx.Args[0]
-		return runGatedAction(ctx, RiskMediumWrite, Plan{
-			Action:    "reserve_doi",
-			HumanMsg:  "Would reserve DOI for %s\n",
-			HumanArgs: []any{id},
-			Data:      map[string]any{"id": id},
-		}, func() error {
-			rec, err := ctx.Client.ReserveDOI(ctx.Cmd.Context(), id)
-			if err != nil {
-				return ctx.R.Failure(ctx.Meta, apiError(err))
-			}
-			return ctx.R.Render(ctx.Meta, rec, func() {
-				ctx.R.Human("Reserved DOI for %s\n", rec.ID)
-			})
+		return runRecordMutation(ctx, RiskMediumWrite, "reserve_doi", "Would reserve DOI for %s\n", ctx.Client.ReserveDOI, func(id string, rec *zenodo.Record) string {
+			return fmt.Sprintf("Reserved DOI for %s\n", rec.ID)
 		})
 	}),
 }
@@ -276,22 +223,12 @@ Use --community to specify the community identifier.`,
 			return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrValidationFailed, "--community is required"))
 		}
 		id := ctx.Args[0]
-		return runGatedAction(ctx, RiskHighWrite, Plan{
-			Action:    "submit_to_community",
-			HumanMsg:  "Would submit %s to community %s\n",
-			HumanArgs: []any{id, community},
-			Data:      map[string]any{"id": id, "community": community},
-		}, func() error {
-			if err := ctx.Client.SubmitToCommunity(ctx.Cmd.Context(), id, community); err != nil {
-				return ctx.R.Failure(ctx.Meta, apiError(err))
-			}
-			return ctx.R.Render(ctx.Meta, map[string]any{
-				"id":        id,
-				"community": community,
-			}, func() {
-				ctx.R.Human("Submitted %s to community %s for review\n", id, community)
-			})
-		})
+		data := map[string]any{"id": id, "community": community}
+		return runGatedErrorAction(ctx, RiskHighWrite, Plan{
+			Action: "submit_to_community", HumanMsg: "Would submit %s to community %s\n", HumanArgs: []any{id, community}, Data: data,
+		}, func(callCtx context.Context) error {
+			return ctx.Client.SubmitToCommunity(callCtx, id, community)
+		}, data, humanf(ctx, "Submitted %s to community %s for review\n", id, community))
 	}),
 }
 

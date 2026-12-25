@@ -77,8 +77,8 @@ Checks: config file exists, profile is configured, token is set, and API is reac
 func doctorRun(ctx context.Context, app *AppContext) []doctorCheck {
 	var checks []doctorCheck
 
-	cfgPath := resolveConfigPath(app.ConfigFile)
-	cfg, err := config.Load(cfgPath)
+	resolver := getInvocationConfigResolver(ctx, app)
+	cfg, err := resolver.load()
 	if err != nil {
 		checks = append(checks, doctorCheck{
 			Name:    "config",
@@ -119,15 +119,8 @@ func doctorRun(ctx context.Context, app *AppContext) []doctorCheck {
 	}
 	checks = append(checks, doctorCheck{Name: "token", OK: true})
 
-	client, err := getClient(app)
-	if err != nil {
-		checks = append(checks, doctorCheck{
-			Name:    "api",
-			OK:      false,
-			Message: "could not create client: " + err.Error(),
-		})
-		return checks
-	}
+	creds = config.ApplySandboxOverride(creds, app.Sandbox)
+	client := newClientFromCredentials(app, creds)
 	_, err = client.ListRecords(ctx)
 	if err != nil {
 		checks = append(checks, doctorCheck{

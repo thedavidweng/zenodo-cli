@@ -2,15 +2,13 @@ package cli
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
 
 	"github.com/spf13/cobra"
 
-	"github.com/thedavidweng/zenodo-cli/internal/model"
-	"github.com/thedavidweng/zenodo-cli/internal/output"
+	"github.com/thedavidweng/zenodo-cli/internal/zenodo"
 )
 
 var filesCmd = &cobra.Command{
@@ -46,7 +44,7 @@ loop:
 		go func(item string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := fn(ctx, item); err != nil {
+			if err := fn(batchCtx, item); err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -65,31 +63,6 @@ loop:
 		return err
 	}
 	return ctx.Err()
-}
-
-func runFilesBatch(ctx *CmdContext, risk RiskTier, humanMsg string, items []string, successVerb string, label func(string) string, op func(context.Context, string) error) error {
-	id := ctx.Args[0]
-	return runGatedAction(ctx, risk, Plan{
-		HumanMsg:  humanMsg,
-		HumanArgs: []any{items[0], id},
-		Data:      map[string]any{"record_id": id, "files": items, "count": len(items)},
-	}, func() error {
-		if err := runFileBatch(ctx.Cmd.Context(), items, 4, op); err != nil {
-			if errors.Is(err, context.Canceled) {
-				return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrInterrupted, "interrupted"))
-			}
-			return ctx.R.Failure(ctx.Meta, apiError(err))
-		}
-		return ctx.R.Render(ctx.Meta, map[string]any{
-			"record_id": id,
-			"files":     items,
-			"count":     len(items),
-		}, func() {
-			for _, item := range items {
-				ctx.R.Human("%s %s\n", successVerb, label(item))
-			}
-		})
-	})
 }
 
 var filesUploadCmd = &cobra.Command{
@@ -127,12 +100,14 @@ to the published file list.`,
 	Args: cobra.ExactArgs(1),
 	RunE: withAuth("files.list", func(ctx *CmdContext) error {
 		id := ctx.Args[0]
-		files, err := ctx.Client.ListFiles(ctx.Cmd.Context(), id)
+		files, err := raceDraftPublishedRead(ctx.Cmd.Context(),
+			func(callCtx context.Context) ([]zenodo.RecordFile, error) { return ctx.Client.ListFiles(callCtx, id) },
+			func(callCtx context.Context) ([]zenodo.RecordFile, error) {
+				return ctx.Client.ListPublishedFiles(callCtx, id)
+			},
+		)
 		if err != nil {
-			files, err = ctx.Client.ListPublishedFiles(ctx.Cmd.Context(), id)
-			if err != nil {
-				return ctx.R.Failure(ctx.Meta, apiError(err))
-			}
+			return ctx.R.Failure(ctx.Meta, apiError(err))
 		}
 		return ctx.R.Render(ctx.Meta, map[string]any{
 			"record_id": id,
@@ -196,27 +171,12 @@ Use --latest to resolve the latest published version before downloading.`,
 			}
 		}
 
-		proceed, err := ctx.Gate.Allow(RiskRead, Plan{
-			HumanMsg:  "Would download files from %s to %s\n",
-			HumanArgs: []any{id, dest},
-			Data:      map[string]any{"record_id": id, "dest": dest},
-		})
-		if err != nil {
-			return err
-		}
-		if !proceed {
-			return nil
-		}
-
-		if err := ctx.Client.DownloadRecord(ctx.Cmd.Context(), id, dest); err != nil {
-			return ctx.R.Failure(ctx.Meta, apiError(err))
-		}
-		return ctx.R.Render(ctx.Meta, map[string]any{
-			"record_id": id,
-			"dest":      dest,
-		}, func() {
-			ctx.R.Human("Downloaded files from %s to %s\n", id, dest)
-		})
+		data := map[string]any{"record_id": id, "dest": dest}
+		return runGatedErrorAction(ctx, RiskRead, Plan{
+			HumanMsg: "Would download files from %s to %s\n", HumanArgs: []any{id, dest}, Data: data,
+		}, func(callCtx context.Context) error {
+			return ctx.Client.DownloadRecord(callCtx, id, dest)
+		}, data, humanf(ctx, "Downloaded files from %s to %s\n", id, dest))
 	}),
 }
 
@@ -254,27 +214,12 @@ without re-uploading them.`,
 	Args: cobra.ExactArgs(1),
 	RunE: withAuth("files.import", func(ctx *CmdContext) error {
 		id := ctx.Args[0]
-		proceed, err := ctx.Gate.Allow(RiskMediumWrite, Plan{
-			Action:    "files_import",
-			HumanMsg:  "Would import files from previous version into %s\n",
-			HumanArgs: []any{id},
-			Data:      map[string]any{"record_id": id},
-		})
-		if err != nil {
-			return err
-		}
-		if !proceed {
-			return nil
-		}
-		if err := ctx.Client.ImportFiles(ctx.Cmd.Context(), id); err != nil {
-			return ctx.R.Failure(ctx.Meta, apiError(err))
-		}
-		return ctx.R.Render(ctx.Meta, map[string]any{
-			"record_id": id,
-			"action":    "files_imported",
-		}, func() {
-			ctx.R.Human("Imported files from previous version into %s\n", id)
-		})
+		data := map[string]any{"record_id": id, "action": "files_imported"}
+		return runGatedErrorAction(ctx, RiskMediumWrite, Plan{
+			Action: "files_import", HumanMsg: "Would import files from previous version into %s\n", HumanArgs: []any{id}, Data: map[string]any{"record_id": id},
+		}, func(callCtx context.Context) error {
+			return ctx.Client.ImportFiles(callCtx, id)
+		}, data, humanf(ctx, "Imported files from previous version into %s\n", id))
 	}),
 }
 

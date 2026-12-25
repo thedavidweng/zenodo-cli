@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -281,5 +282,113 @@ func TestGateAllowReadOnlyStillBlocksDryRun(t *testing.T) {
 
 	if _, err := g.Allow(RiskHighWrite, Plan{HumanMsg: "x\n"}); err == nil {
 		t.Error("--read-only should still block")
+	}
+}
+
+func TestRaceDraftPublishedReadPrefersDraft(t *testing.T) {
+	got, err := raceDraftPublishedRead(context.Background(),
+		func(ctx context.Context) (string, error) {
+			time.Sleep(20 * time.Millisecond)
+			return "draft", nil
+		},
+		func(ctx context.Context) (string, error) {
+			return "published", nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("race: %v", err)
+	}
+	if got != "draft" {
+		t.Fatalf("winner = %q, want draft", got)
+	}
+}
+
+func TestRaceDraftPublishedReadFallsBackOnDraft404(t *testing.T) {
+	got, err := raceDraftPublishedRead(context.Background(),
+		func(ctx context.Context) (string, error) {
+			return "", &zenodo.APIError{StatusCode: 404, Message: "no draft"}
+		},
+		func(ctx context.Context) (string, error) {
+			return "published", nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("race: %v", err)
+	}
+	if got != "published" {
+		t.Fatalf("winner = %q, want published", got)
+	}
+}
+
+func TestRaceDraftPublishedReadReturnsNon404Early(t *testing.T) {
+	earlyErr := errors.New("draft backend failed")
+	start := time.Now()
+	_, err := raceDraftPublishedRead(context.Background(),
+		func(ctx context.Context) (string, error) {
+			return "", earlyErr
+		},
+		func(ctx context.Context) (string, error) {
+			time.Sleep(200 * time.Millisecond)
+			return "published", nil
+		},
+	)
+	if !errors.Is(err, earlyErr) {
+		t.Fatalf("error = %v, want %v", err, earlyErr)
+	}
+	if elapsed := time.Since(start); elapsed >= 150*time.Millisecond {
+		t.Fatalf("non-404 error was not returned early: %v", elapsed)
+	}
+}
+
+func TestInvocationConfigResolverLoadsOnce(t *testing.T) {
+	_, cfgPath := setupFakeZenodoTest(t)
+	resolver := &invocationConfigResolver{configFile: cfgPath, profileName: "test"}
+
+	cfg, err := resolver.load()
+	if err != nil {
+		t.Fatalf("first load: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, []byte("invalid: ["), 0o600); err != nil {
+		t.Fatalf("corrupt config: %v", err)
+	}
+	again, err := resolver.load()
+	if err != nil {
+		t.Fatalf("cached load: %v", err)
+	}
+	if again != cfg {
+		t.Fatal("resolver reloaded config instead of reusing invocation-scoped config")
+	}
+}
+
+func TestWithPublicClientReportsCredentialError(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	cfgContent := `current_profile: test
+profiles:
+  test:
+    token: "env:ZENODO_TEST_MISSING_PUBLIC_TOKEN"
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	_ = os.Unsetenv("ZENODO_TEST_MISSING_PUBLIC_TOKEN")
+
+	wrapped := withPublicClient("test.public", func(ctx *CmdContext) error {
+		t.Fatal("handler should not run when credentials cannot resolve")
+		return nil
+	})
+	cmd := &cobra.Command{Use: "test"}
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetContext(WithAppContext(context.Background(), &AppContext{
+		ConfigFile: cfgPath,
+		Profile:    "test",
+		StartedAt:  time.Now(),
+		RequestID:  "test",
+	}))
+
+	if err := wrapped(cmd, nil); err == nil {
+		t.Fatal("expected credential resolution error")
 	}
 }

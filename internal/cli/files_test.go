@@ -175,7 +175,7 @@ func TestFilesUploadCancellationReturnsInterrupted(t *testing.T) {
 	}
 }
 
-func TestRunFileBatchStopsQueuedItemsWithoutCancelingActive(t *testing.T) {
+func TestRunFileBatchCancelsActiveAndStopsQueuedItems(t *testing.T) {
 	slowStarted := make(chan struct{})
 	releaseSlow := make(chan struct{})
 	slowCtxErr := make(chan error, 1)
@@ -210,8 +210,8 @@ func TestRunFileBatchStopsQueuedItemsWithoutCancelingActive(t *testing.T) {
 	if err := <-done; !errors.Is(err, batchErr) {
 		t.Fatalf("runFileBatch error = %v, want %v", err, batchErr)
 	}
-	if err := <-slowCtxErr; err != nil {
-		t.Fatalf("active item context was canceled: %v", err)
+	if err := <-slowCtxErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("active item context error = %v, want context canceled", err)
 	}
 	select {
 	case err := <-queuedCtxErr:
