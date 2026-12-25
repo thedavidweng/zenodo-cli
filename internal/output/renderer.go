@@ -81,41 +81,14 @@ func (r *Renderer) buildMeta(input RuntimeMetaInput, warnings []string) model.Me
 	}
 }
 
-type fullMeta struct {
-	Command       string   `json:"command"`
-	Profile       string   `json:"profile"`
-	DurationMS    int64    `json:"duration_ms"`
-	SchemaVersion string   `json:"schema_version"`
-	RequestID     string   `json:"request_id"`
-	Warnings      []string `json:"warnings"`
-}
-
-type fullEnvelope struct {
-	OK    bool             `json:"ok"`
-	Data  any              `json:"data"`
-	Error *model.ErrorBody `json:"error"`
-	Meta  fullMeta         `json:"meta"`
-}
-
 func (r *Renderer) writeJSON(env *model.Envelope) error {
 	var raw any = env
 	if r.Full {
-		warnings := env.Meta.Warnings
-		if warnings == nil {
-			warnings = []string{}
-		}
-		raw = &fullEnvelope{
+		raw = &model.FullEnvelope{
 			OK:    env.OK,
 			Data:  env.Data,
 			Error: env.Error,
-			Meta: fullMeta{
-				Command:       env.Meta.Command,
-				Profile:       env.Meta.Profile,
-				DurationMS:    env.Meta.DurationMS,
-				SchemaVersion: env.Meta.SchemaVersion,
-				RequestID:     env.Meta.RequestID,
-				Warnings:      warnings,
-			},
+			Meta:  env.Meta.Full(),
 		}
 	}
 

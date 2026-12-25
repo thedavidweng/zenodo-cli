@@ -33,14 +33,14 @@ var apiGetCmd = &cobra.Command{
 		path := zenodo.EnsureLeadingSlash(ctx.Args[0])
 		accept, contentType := mediaTypes(ctx)
 
-		var result any
+		var result json.RawMessage
 		err := ctx.Client.DoWithMedia(ctx.Cmd.Context(), "GET", path, accept, contentType, nil, &result)
 		if err != nil {
 			return ctx.R.Failure(ctx.Meta, apiError(err))
 		}
 
 		if ctx.App.JSON {
-			return ctx.R.Success(ctx.Meta, result, nil)
+			return ctx.R.Success(ctx.Meta, rawData(result), nil)
 		}
 		return printJSON(ctx, result)
 	}),
@@ -138,14 +138,14 @@ draft are rejected because they silently drop creators, license and more.`, meth
 					"body uses the legacy Zenodo schema, which the InvenioRDM draft endpoint would silently truncate (dropping creators, license, ...); GET with --accept %s and PUT with --content-type %s", rdmMediaType, rdmMediaType))
 			}
 
-			var result any
+			var result json.RawMessage
 			err = ctx.Client.DoWithMedia(ctx.Cmd.Context(), method, path, accept, contentType, body, &result)
 			if err != nil {
 				return ctx.R.Failure(ctx.Meta, apiError(err))
 			}
 
 			if ctx.App.JSON {
-				return ctx.R.Success(ctx.Meta, result, nil)
+				return ctx.R.Success(ctx.Meta, rawData(result), nil)
 			}
 			return printJSON(ctx, result)
 		}),
@@ -153,12 +153,29 @@ draft are rejected because they silently drop creators, license and more.`, meth
 }
 
 func printJSON(ctx *CmdContext, v any) error {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
+	w := ctx.Cmd.OutOrStdout()
+	if raw, ok := v.(json.RawMessage); ok && !ctx.App.Pretty {
+		if len(raw) == 0 {
+			raw = json.RawMessage("null")
+		}
+		if _, err := w.Write(raw); err != nil {
+			return err
+		}
+		_, err := w.Write([]byte{'\n'})
 		return err
 	}
-	_, err = ctx.Cmd.OutOrStdout().Write(append(b, '\n'))
-	return err
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+// rawData wraps a raw JSON payload for the envelope, keeping a nil interface
+// for empty (e.g. 204 No Content) responses so `data` stays omitted.
+func rawData(raw json.RawMessage) any {
+	if len(raw) == 0 {
+		return nil
+	}
+	return raw
 }
 
 func init() {
