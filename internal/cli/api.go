@@ -154,7 +154,7 @@ draft are rejected because they silently drop creators, license and more.`, meth
 
 func printJSON(ctx *CmdContext, v any) error {
 	w := ctx.Cmd.OutOrStdout()
-	if raw, ok := v.(json.RawMessage); ok {
+	if raw, ok := v.(json.RawMessage); ok && !ctx.App.Pretty {
 		if len(raw) == 0 {
 			raw = json.RawMessage("null")
 		}
