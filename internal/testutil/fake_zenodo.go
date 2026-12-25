@@ -32,22 +32,25 @@ type fakeRecord struct {
 
 // FakeZenodo is an in-memory HTTP server that simulates the Zenodo InvenioRDM API.
 type FakeZenodo struct {
-	Server     *httptest.Server
-	Token      string
-	mu         sync.Mutex
-	records    map[string]*fakeRecord
-	nextID     int
-	ValidToken string
+	Server       *httptest.Server
+	Token        string
+	mu           sync.Mutex
+	records      map[string]*fakeRecord
+	nextID       int
+	ValidToken   string
+	latency      time.Duration
+	rangeSupport bool
 }
 
 // NewFakeZenodo starts a new fake Zenodo server. Requests must carry
 // "Authorization: Bearer <token>" where token matches the configured value.
 func NewFakeZenodo(token string) *FakeZenodo {
 	fz := &FakeZenodo{
-		Token:      token,
-		ValidToken: token,
-		records:    make(map[string]*fakeRecord),
-		nextID:     1,
+		Token:        token,
+		ValidToken:   token,
+		records:      make(map[string]*fakeRecord),
+		nextID:       1,
+		rangeSupport: true,
 	}
 	mux := http.NewServeMux()
 	fz.registerRoutes(mux)
@@ -63,6 +66,65 @@ func (fz *FakeZenodo) Close() {
 // URL returns the base URL of the fake server.
 func (fz *FakeZenodo) URL() string {
 	return fz.Server.URL
+}
+
+// SetLatency configures a deterministic delay before each 64 KiB response chunk.
+func (fz *FakeZenodo) SetLatency(latency time.Duration) {
+	fz.mu.Lock()
+	defer fz.mu.Unlock()
+	fz.latency = latency
+}
+
+// SetRangeSupport controls whether file content responses honor Range requests.
+func (fz *FakeZenodo) SetRangeSupport(supported bool) {
+	fz.mu.Lock()
+	defer fz.mu.Unlock()
+	fz.rangeSupport = supported
+}
+
+// SeedPublishedFiles creates a published record with the supplied file contents.
+func (fz *FakeZenodo) SeedPublishedFiles(id string, files map[string][]byte) {
+	fz.mu.Lock()
+	defer fz.mu.Unlock()
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	rec := &fakeRecord{
+		ID:           id,
+		Title:        "seeded record",
+		Status:       "published",
+		FileContents: make(map[string][]byte, len(files)),
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	for key, content := range files {
+		rec.FileContents[key] = content
+		rec.Files = append(rec.Files, map[string]any{
+			"key":      key,
+			"size":     int64(len(content)),
+			"checksum": fmt.Sprintf("md5:%x", md5.Sum(content)),
+			"status":   "completed",
+		})
+	}
+	fz.records[id] = rec
+}
+
+// SeedPublishedLargeFile creates a published record with a deterministic large payload.
+func (fz *FakeZenodo) SeedPublishedLargeFile(id, key string, size int64) {
+	fz.SeedPublishedFiles(id, map[string][]byte{key: deterministicLargePayload(size)})
+}
+
+func deterministicLargePayload(size int64) []byte {
+	payload := make([]byte, size)
+	const blockSize = 64 * 1024
+	for blockStart := int64(0); blockStart < size; blockStart += blockSize {
+		seed := uint32(blockStart/blockSize)*1664525 + 1013904223
+		end := min(blockStart+blockSize, size)
+		for i := blockStart; i < end; i++ {
+			seed = seed*1664525 + 1013904223
+			payload[i] = byte(seed >> 24)
+		}
+	}
+	return payload
 }
 
 func (fz *FakeZenodo) registerRoutes(mux *http.ServeMux) {
@@ -312,7 +374,7 @@ func (fz *FakeZenodo) matchRecordRoute(w http.ResponseWriter, r *http.Request, r
 	for _, route := range []patternRoute{
 		{http.MethodPut, "draft/files/", "/content", func(fn string) { fz.handleUploadFileContent(w, r, recordID, fn) }},
 		{http.MethodPost, "draft/files/", "/commit", func(fn string) { fz.handleCommitFile(w, recordID, fn) }},
-		{http.MethodGet, "files/", "/content", func(fn string) { fz.handleDownloadFile(w, recordID, fn) }},
+		{http.MethodGet, "files/", "/content", func(fn string) { fz.handleDownloadFile(w, r, recordID, fn) }},
 	} {
 		if strings.HasPrefix(rest, route.prefix) && strings.HasSuffix(rest, route.suffix) && r.Method == route.method {
 			filename := strings.TrimSuffix(strings.TrimPrefix(rest, route.prefix), route.suffix)
@@ -594,26 +656,83 @@ func (fz *FakeZenodo) handleCommitFile(w http.ResponseWriter, recordID, filename
 	http.Error(w, `{"message":"File not found"}`, http.StatusNotFound)
 }
 
-func (fz *FakeZenodo) handleDownloadFile(w http.ResponseWriter, recordID, filename string) {
+func (fz *FakeZenodo) handleDownloadFile(w http.ResponseWriter, r *http.Request, recordID, filename string) {
 	fz.mu.Lock()
-	defer fz.mu.Unlock()
-
 	rec, ok := fz.records[recordID]
 	if !ok {
+		fz.mu.Unlock()
 		http.Error(w, `{"message":"Record not found"}`, http.StatusNotFound)
 		return
 	}
 
 	content, ok := rec.FileContents[filename]
 	if !ok {
+		fz.mu.Unlock()
 		http.Error(w, `{"message":"File not found"}`, http.StatusNotFound)
 		return
 	}
+	latency := fz.latency
+	rangeSupport := fz.rangeSupport
+	fz.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(content)
+	if rangeSupport {
+		w.Header().Set("Accept-Ranges", "bytes")
+	}
+
+	start, end := int64(0), int64(len(content))-1
+	status := http.StatusOK
+	if rangeHeader := r.Header.Get("Range"); rangeHeader != "" && rangeSupport {
+		if rangeStart, rangeEnd, ok := parseByteRange(rangeHeader, int64(len(content))); ok {
+			start, end = rangeStart, rangeEnd
+			status = http.StatusPartialContent
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(content)))
+		} else {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(content)))
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+	}
+
+	body := content[start : end+1]
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	writeChunkedWithLatency(w, body, latency)
+}
+
+func parseByteRange(header string, size int64) (start, end int64, ok bool) {
+	spec, ok := strings.CutPrefix(header, "bytes=")
+	if !ok || strings.Contains(spec, ",") {
+		return 0, 0, false
+	}
+	startText, endText, ok := strings.Cut(spec, "-")
+	if !ok {
+		return 0, 0, false
+	}
+	start, err := strconv.ParseInt(startText, 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	end, err = strconv.ParseInt(endText, 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	if start < 0 || end < start || end >= size {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+func writeChunkedWithLatency(w http.ResponseWriter, content []byte, latency time.Duration) {
+	const chunkSize = 64 * 1024
+	for start := 0; start < len(content); start += chunkSize {
+		if latency > 0 {
+			time.Sleep(latency)
+		}
+		end := min(start+chunkSize, len(content))
+		_, _ = w.Write(content[start:end])
+	}
 }
 
 func (fz *FakeZenodo) handleListFiles(w http.ResponseWriter, id string, published bool) {
