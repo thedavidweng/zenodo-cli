@@ -242,6 +242,12 @@ func (c *Client) setAuthHeaders(req *http.Request, contentType string) {
 	}
 }
 
+// maxBodyBufRetain caps both the ContentLength pre-allocation hint and the
+// size of a buffer returned to the pool, so a single huge or maliciously
+// headed response cannot pin memory in the pool or force a giant upfront
+// allocation.
+const maxBodyBufRetain = 1 << 20
+
 var bodyBufPool = sync.Pool{New: func() any { return &bytes.Buffer{} }}
 
 func (c *Client) handleResponse(resp *http.Response, result any) error {
@@ -269,14 +275,19 @@ func (c *Client) handleResponse(resp *http.Response, result any) error {
 		}
 		bufp.Reset()
 		if resp.ContentLength > 0 {
-			bufp.Grow(int(resp.ContentLength))
+			bufp.Grow(min(int(resp.ContentLength), maxBodyBufRetain))
+		}
+		putBuf := func() {
+			if bufp.Cap() <= maxBodyBufRetain {
+				bodyBufPool.Put(bufp)
+			}
 		}
 		if _, err := bufp.ReadFrom(resp.Body); err != nil {
-			bodyBufPool.Put(bufp)
+			putBuf()
 			return fmt.Errorf("read response: %w", err)
 		}
 		err := json.Unmarshal(bufp.Bytes(), result)
-		bodyBufPool.Put(bufp)
+		putBuf()
 		if err != nil {
 			return fmt.Errorf("decode response: %w", err)
 		}
