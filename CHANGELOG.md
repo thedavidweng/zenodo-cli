@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.2](https://github.com/thedavidweng/zenodo-cli/compare/v0.4.1...v0.4.2) (2026-12-25)
+
+
+### Performance
+
+* **cli:** race draft and published reads ([#78](https://github.com/thedavidweng/zenodo-cli/issues/78)) ([d171010](https://github.com/thedavidweng/zenodo-cli/commit/d1710101b781fe0046840257dedcfff238b771f5))
+* raw JSON api pipeline, envelope dedup, cheaper record decode ([#79](https://github.com/thedavidweng/zenodo-cli/issues/79)) ([304443b](https://github.com/thedavidweng/zenodo-cli/commit/304443b089c08fbdf6b3dd568dff177b6fcfa60c))
+
 ## [0.4.1](https://github.com/thedavidweng/zenodo-cli/compare/v0.4.0...v0.4.1) (2026-12-13)
 
 
