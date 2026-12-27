@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.3](https://github.com/thedavidweng/zenodo-cli/compare/v0.4.2...v0.4.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* **config:** harden atomic save and credential resolution ([#84](https://github.com/thedavidweng/zenodo-cli/issues/84)) ([4deb19d](https://github.com/thedavidweng/zenodo-cli/commit/4deb19daac2662e3804056886a2148fe2711e238))
+
+
+### Performance
+
+* unify error specs and stream JSON envelopes ([#87](https://github.com/thedavidweng/zenodo-cli/issues/87)) ([1cbc6ab](https://github.com/thedavidweng/zenodo-cli/commit/1cbc6aba2e99eca44c2324dc12fe70a696e5e7f5))
+* **zenodo:** deepen client decode and transfers ([#86](https://github.com/thedavidweng/zenodo-cli/issues/86)) ([45b2e63](https://github.com/thedavidweng/zenodo-cli/commit/45b2e63c2549f82c72a942840e14d9e326e6cab3))
+
 ## [0.4.2](https://github.com/thedavidweng/zenodo-cli/compare/v0.4.1...v0.4.2) (2026-12-25)
 
 
