@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -164,6 +165,56 @@ func BenchmarkHandleResponseSearch(b *testing.B) {
 		}
 		var sr SearchResponse
 		if err := c.handleResponse(resp, &sr); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkHandleResponseRawMessage(b *testing.B) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(sampleRecordJSON)
+	}))
+	b.Cleanup(srv.Close)
+
+	c := NewClient(srv.URL, "bench-token")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		resp, err := c.HTTPClient.Get(srv.URL)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var raw json.RawMessage
+		if err := c.handleResponse(resp, &raw); err != nil {
+			b.Fatal(err)
+		}
+		if len(raw) == 0 {
+			b.Fatal("empty raw response")
+		}
+	}
+}
+
+func BenchmarkDoJSONRawMessage(b *testing.B) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	b.Cleanup(srv.Close)
+
+	c := NewClient(srv.URL, "bench-token")
+	payload := json.RawMessage(sampleRecordJSON)
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		var result json.RawMessage
+		if err := c.doJSON(ctx, http.MethodPost, "/api/raw", "", "", payload, &result); err != nil {
 			b.Fatal(err)
 		}
 	}

@@ -51,6 +51,7 @@ func (c *Client) UploadFile(ctx context.Context, id, filePath string) error {
 	}
 
 	filename := filepath.Base(filePath)
+	escapedFilename := url.PathEscape(filename)
 
 	initBody := []map[string]any{{"key": filename}}
 	if err := c.do(ctx, http.MethodPost, "/api/records/"+id+"/draft/files", initBody, nil); err != nil {
@@ -60,11 +61,11 @@ func (c *Client) UploadFile(ctx context.Context, id, filePath string) error {
 	openFile := func() (io.ReadCloser, error) {
 		return os.Open(filePath)
 	}
-	if err := c.doRequest(ctx, http.MethodPut, "/api/records/"+id+"/draft/files/"+url.PathEscape(filename)+"/content", openFile, "application/octet-stream", info.Size(), nil); err != nil {
+	if err := c.doRequest(ctx, http.MethodPut, "/api/records/"+id+"/draft/files/"+escapedFilename+"/content", openFile, "application/octet-stream", info.Size(), nil); err != nil {
 		return fmt.Errorf("upload content: %w", err)
 	}
 
-	if err := c.do(ctx, http.MethodPost, "/api/records/"+id+"/draft/files/"+url.PathEscape(filename)+"/commit", nil, nil); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/api/records/"+id+"/draft/files/"+escapedFilename+"/commit", nil, nil); err != nil {
 		return fmt.Errorf("commit file: %w", err)
 	}
 
@@ -78,7 +79,7 @@ func (c *Client) ListFiles(ctx context.Context, id string) ([]RecordFile, error)
 
 // DeleteFile deletes a file from a draft record.
 func (c *Client) DeleteFile(ctx context.Context, id, filename string) error {
-	return c.do(ctx, http.MethodDelete, "/api/records/"+id+"/draft/files/"+filename, nil, nil)
+	return c.do(ctx, http.MethodDelete, "/api/records/"+id+"/draft/files/"+url.PathEscape(filename), nil, nil)
 }
 
 // ListPublishedFiles lists files on a published record.
@@ -89,7 +90,7 @@ func (c *Client) ListPublishedFiles(ctx context.Context, id string) ([]RecordFil
 // GetFile retrieves metadata for a single file in a draft record.
 func (c *Client) GetFile(ctx context.Context, id, filename string) (*RecordFile, error) {
 	var f RecordFile
-	if err := c.do(ctx, http.MethodGet, "/api/records/"+id+"/draft/files/"+filename, nil, &f); err != nil {
+	if err := c.do(ctx, http.MethodGet, "/api/records/"+id+"/draft/files/"+url.PathEscape(filename), nil, &f); err != nil {
 		return nil, err
 	}
 	return &f, nil
@@ -300,6 +301,8 @@ func (c *Client) downloadFileRanged(ctx context.Context, id string, root *os.Roo
 		}
 	}()
 	if err := out.file.Truncate(size); err != nil {
+		_ = resp.Body.Close()
+		releaseTransferStream(budget)
 		return fmt.Errorf("allocate file %s: %w", key, err)
 	}
 
@@ -405,22 +408,23 @@ func writeSerialBody(out *os.File, body io.Reader, size int64) error {
 	return nil
 }
 
-func copySequential(dst io.Writer, src io.Reader) (int64, error) {
+func getCopyBuf() *[]byte {
 	bufp, ok := copyBufPool.Get().(*[]byte)
 	if !ok {
 		fresh := make([]byte, copyBufferSize)
 		bufp = &fresh
 	}
+	return bufp
+}
+
+func copySequential(dst io.Writer, src io.Reader) (int64, error) {
+	bufp := getCopyBuf()
 	defer copyBufPool.Put(bufp)
 	return io.CopyBuffer(dst, src, *bufp)
 }
 
 func copyAt(dst io.WriterAt, src io.Reader, offset int64) (int64, error) {
-	bufp, ok := copyBufPool.Get().(*[]byte)
-	if !ok {
-		fresh := make([]byte, copyBufferSize)
-		bufp = &fresh
-	}
+	bufp := getCopyBuf()
 	defer copyBufPool.Put(bufp)
 
 	var written int64
@@ -492,11 +496,11 @@ func createDownloadOutput(root *os.Root, key string) (*downloadOutput, error) {
 	}
 
 	for range 10 {
-		randomBytes := make([]byte, 8)
-		if _, err := rand.Read(randomBytes); err != nil {
+		var randomBytes [8]byte
+		if _, err := rand.Read(randomBytes[:]); err != nil {
 			return nil, fmt.Errorf("create temporary name for %s: %w", key, err)
 		}
-		tempRel := filepath.Join(dir, fmt.Sprintf(".zenodo-download-%x", randomBytes))
+		tempRel := filepath.Join(dir, fmt.Sprintf(".zenodo-download-%x", randomBytes[:]))
 		file, err := root.OpenFile(tempRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 		if errors.Is(err, os.ErrExist) {
 			continue
@@ -546,7 +550,7 @@ func (c *Client) newFileContentRequest(ctx context.Context, id, key, rangeHeader
 	if err != nil {
 		return nil, fmt.Errorf("create request for %s: %w", key, err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("Authorization", c.bearerHeader())
 	// Zenodo's content endpoint returns 406 for "application/octet-stream";
 	// content negotiation only accepts the browser-style default.
 	req.Header.Set("Accept", "*/*")

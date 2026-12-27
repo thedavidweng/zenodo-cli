@@ -96,9 +96,18 @@ func (c *Client) doJSON(ctx context.Context, method, path, accept, contentType s
 		opts.contentType = "application/json"
 	}
 	if body != nil {
-		bodyBytes, err := json.Marshal(body)
-		if err != nil {
-			return fmt.Errorf("marshal body: %w", err)
+		var bodyBytes []byte
+		switch raw := body.(type) {
+		case json.RawMessage:
+			bodyBytes = raw
+		case []byte:
+			bodyBytes = raw
+		default:
+			var err error
+			bodyBytes, err = json.Marshal(body)
+			if err != nil {
+				return fmt.Errorf("marshal body: %w", err)
+			}
 		}
 		opts.openBody = func() (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(bodyBytes)), nil
@@ -131,19 +140,22 @@ func (c *Client) doRequest(ctx context.Context, method, path string, openBody fu
 // other 4xx responses.
 func (c *Client) execute(ctx context.Context, opts *requestOptions) error {
 	var lastErr error
-	timer := time.NewTimer(0)
-	if !timer.Stop() {
-		<-timer.C
-	}
-	defer timer.Stop()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 
 	wait := func(d time.Duration) error {
-		timer.Reset(d)
+		if timer == nil {
+			timer = time.NewTimer(d)
+		} else {
+			timer.Reset(d)
+		}
 		select {
 		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
+			timer.Stop()
 			return ctx.Err()
 		case <-timer.C:
 			return nil
@@ -230,12 +242,15 @@ func parseRetryAfter(resp *http.Response) time.Duration {
 	return wait
 }
 
-func (c *Client) setAuthHeaders(req *http.Request, contentType string) {
-	auth := c.authHeader
-	if auth == "" {
-		auth = "Bearer " + c.Token
+func (c *Client) bearerHeader() string {
+	if c.authHeader != "" {
+		return c.authHeader
 	}
-	req.Header.Set("Authorization", auth)
+	return "Bearer " + c.Token
+}
+
+func (c *Client) setAuthHeaders(req *http.Request, contentType string) {
+	req.Header.Set("Authorization", c.bearerHeader())
 	req.Header.Set("Accept", "application/json")
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
@@ -250,15 +265,40 @@ const maxBodyBufRetain = 1 << 20
 
 var bodyBufPool = sync.Pool{New: func() any { return &bytes.Buffer{} }}
 
+func getBodyBuf(contentLength int64) *bytes.Buffer {
+	bufp, ok := bodyBufPool.Get().(*bytes.Buffer)
+	if !ok {
+		bufp = &bytes.Buffer{}
+	}
+	bufp.Reset()
+	if contentLength > 0 {
+		grow := maxBodyBufRetain
+		if contentLength < int64(maxBodyBufRetain) {
+			grow = int(contentLength)
+		}
+		bufp.Grow(grow)
+	}
+	return bufp
+}
+
+func putBodyBuf(bufp *bytes.Buffer) {
+	if bufp.Cap() <= maxBodyBufRetain {
+		bodyBufPool.Put(bufp)
+	}
+}
+
 func (c *Client) handleResponse(resp *http.Response, result any) error {
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
-		bodyBytes, err := io.ReadAll(resp.Body)
-		if err != nil {
+		bufp := getBodyBuf(min(resp.ContentLength, 64<<10))
+		if _, err := bufp.ReadFrom(io.LimitReader(resp.Body, 64<<10)); err != nil {
+			putBodyBuf(bufp)
 			return fmt.Errorf("read error response: %w", err)
 		}
-		return parseAPIError(resp.StatusCode, bodyBytes)
+		err := parseAPIError(resp.StatusCode, bufp.Bytes())
+		putBodyBuf(bufp)
+		return err
 	}
 
 	if resp.StatusCode == http.StatusNoContent {
@@ -266,28 +306,28 @@ func (c *Client) handleResponse(resp *http.Response, result any) error {
 	}
 
 	if result != nil {
-		// A pooled, pre-sized buffer plus Unmarshal allocates less than a
-		// streaming Decoder (which copies input into its own growing buffer)
-		// and less than ReadAll (which reallocates while it grows).
-		bufp, ok := bodyBufPool.Get().(*bytes.Buffer)
-		if !ok {
-			bufp = &bytes.Buffer{}
-		}
-		bufp.Reset()
-		if resp.ContentLength > 0 {
-			bufp.Grow(min(int(resp.ContentLength), maxBodyBufRetain))
-		}
-		putBuf := func() {
-			if bufp.Cap() <= maxBodyBufRetain {
-				bodyBufPool.Put(bufp)
-			}
-		}
+		bufp := getBodyBuf(resp.ContentLength)
 		if _, err := bufp.ReadFrom(resp.Body); err != nil {
-			putBuf()
+			putBodyBuf(bufp)
 			return fmt.Errorf("read response: %w", err)
 		}
-		err := json.Unmarshal(bufp.Bytes(), result)
-		putBuf()
+		data := bufp.Bytes()
+		if raw, ok := result.(*json.RawMessage); ok {
+			if !json.Valid(data) {
+				err := json.Unmarshal(data, raw)
+				putBodyBuf(bufp)
+				if err != nil {
+					return fmt.Errorf("decode response: %w", err)
+				}
+				return fmt.Errorf("decode response: invalid JSON")
+			}
+			trimmed := bytes.TrimSpace(data)
+			*raw = append((*raw)[:0], trimmed...)
+			putBodyBuf(bufp)
+			return nil
+		}
+		err := json.Unmarshal(data, result)
+		putBodyBuf(bufp)
 		if err != nil {
 			return fmt.Errorf("decode response: %w", err)
 		}

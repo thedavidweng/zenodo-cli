@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -35,8 +36,9 @@ func (c *Client) listPaginated(ctx context.Context, basePath string) (SearchResp
 	if strings.Contains(basePath, "?") {
 		sep = "&size="
 	}
+	pagePrefix := basePath + sep + strconv.Itoa(perPage) + "&page="
 	pageURL := func(p int) string {
-		return fmt.Sprintf("%s%s%d&page=%d", basePath, sep, perPage, p)
+		return pagePrefix + strconv.Itoa(p)
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -89,7 +91,11 @@ fed:
 	}
 
 	merged := first
-	hits := make([]Record, 0, total)
+	totalHits := 0
+	for _, pageHits := range pagesHits {
+		totalHits += len(pageHits)
+	}
+	hits := make([]Record, 0, totalHits)
 	for _, pageHits := range pagesHits {
 		hits = append(hits, pageHits...)
 	}
