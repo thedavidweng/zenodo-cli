@@ -67,3 +67,43 @@ func BenchmarkSave(b *testing.B) {
 		}
 	}
 }
+
+var (
+	benchBoolSink  bool
+	benchCredsSink Credentials
+)
+
+func BenchmarkParseBool(b *testing.B) {
+	inputs := []string{"1", "true", "TRUE", "yes", " false ", "0", "\tyes\n"}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	i := 0
+	for b.Loop() {
+		benchBoolSink = ParseBool(inputs[i%len(inputs)])
+		i++
+	}
+}
+
+func BenchmarkResolveClientConfigFromConfig(b *testing.B) {
+	b.Setenv("ZENODO_TOKEN", "")
+	b.Setenv("ZENODO_SANDBOX", "")
+	b.Setenv("ZENODO_API_URL", "")
+
+	cfg := &Config{
+		CurrentProfile: DefaultProfile,
+		Profiles: map[string]*Profile{
+			DefaultProfile: {Token: "bench-token-abc123"},
+		},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		creds, err := ResolveClientConfigFromConfig(cfg, "", false, true)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchCredsSink = creds
+	}
+}

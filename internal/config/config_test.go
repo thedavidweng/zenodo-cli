@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -194,6 +195,57 @@ func TestSaveOverwritesExisting(t *testing.T) {
 	}
 }
 
+func TestSaveAtomicOverwrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows overwrite uses remove-and-retry")
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := &Config{
+		CurrentProfile: DefaultProfile,
+		Profiles: map[string]*Profile{
+			DefaultProfile: {Token: "initial-token"},
+		},
+	}
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("initial Save: %v", err)
+	}
+
+	stop := make(chan struct{})
+	missing := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := os.ReadFile(path); errors.Is(err, os.ErrNotExist) {
+				missing <- err
+				return
+			}
+		}
+	}()
+
+	for range 100 {
+		if err := Save(path, cfg); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("Save during overwrite: %v", err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	select {
+	case err := <-missing:
+		t.Fatalf("config path missing during overwrite: %v", err)
+	default:
+	}
+}
+
 func TestGetProfile(t *testing.T) {
 	cfg := &Config{
 		CurrentProfile: "default",
@@ -323,8 +375,12 @@ func TestLoadNilProfilesInit(t *testing.T) {
 
 func TestSaveDefaultsEmptyCurrentProfile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := Save(path, &Config{Profiles: map[string]*Profile{"default": {}}}); err != nil {
+	input := &Config{Profiles: map[string]*Profile{"default": {}}}
+	if err := Save(path, input); err != nil {
 		t.Fatal(err)
+	}
+	if input.CurrentProfile != "" {
+		t.Errorf("Save mutated input current_profile to %q", input.CurrentProfile)
 	}
 	cfg, err := Load(path)
 	if err != nil {

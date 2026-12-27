@@ -7,9 +7,7 @@ import (
 )
 
 func TestDefaultConfigPath(t *testing.T) {
-	orig := os.Getenv("XDG_CONFIG_HOME")
-	defer func() { _ = os.Setenv("XDG_CONFIG_HOME", orig) }()
-	mustUnsetenv(t, "XDG_CONFIG_HOME")
+	t.Setenv("XDG_CONFIG_HOME", "")
 
 	path := DefaultConfigPath()
 	if path == "" {
@@ -34,11 +32,8 @@ func TestDefaultConfigPath(t *testing.T) {
 }
 
 func TestDefaultConfigPathUsesXDG(t *testing.T) {
-	orig := os.Getenv("XDG_CONFIG_HOME")
-	defer func() { _ = os.Setenv("XDG_CONFIG_HOME", orig) }()
-
 	xdg := "/tmp/test-xdg-config"
-	mustSetenv(t, "XDG_CONFIG_HOME", xdg)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
 	path := DefaultConfigPath()
 
 	want := filepath.Join(xdg, "zenodo-cli", "config.yaml")

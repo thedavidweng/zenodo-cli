@@ -1,10 +1,13 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -20,6 +23,18 @@ type Profile struct {
 	Token   string `yaml:"token"`
 	Sandbox bool   `yaml:"sandbox"`
 	BaseURL string `yaml:"base_url"`
+}
+
+var yamlBufferPool = sync.Pool{
+	New: func() any { return &bytes.Buffer{} },
+}
+
+func getYAMLBuffer() *bytes.Buffer {
+	if buf, ok := yamlBufferPool.Get().(*bytes.Buffer); ok {
+		buf.Reset()
+		return buf
+	}
+	return &bytes.Buffer{}
 }
 
 func Load(path string) (*Config, error) {
@@ -43,13 +58,23 @@ func Save(path string, cfg *Config) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
-	if cfg.CurrentProfile == "" {
-		cfg.CurrentProfile = DefaultProfile
+
+	out := *cfg
+	if out.CurrentProfile == "" {
+		out.CurrentProfile = DefaultProfile
 	}
-	data, err := yaml.Marshal(cfg)
-	if err != nil {
+	buf := getYAMLBuffer()
+	defer yamlBufferPool.Put(buf)
+	encoder := yaml.NewEncoder(buf)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(&out); err != nil {
+		_ = encoder.Close()
 		return fmt.Errorf("marshal config: %w", err)
 	}
+	if err := encoder.Close(); err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+
 	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
@@ -61,17 +86,21 @@ func Save(path string, cfg *Config) error {
 		_ = tmp.Close()
 		return fmt.Errorf("chmod temp file: %w", err)
 	}
-	if _, err := tmp.Write(data); err != nil {
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("write config: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
 	}
-	// Windows requires removing the destination before rename.
-	_ = os.Remove(path)
 	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("rename config: %w", err)
+		if runtime.GOOS != "windows" {
+			return fmt.Errorf("rename config: %w", err)
+		}
+		_ = os.Remove(path)
+		if err := os.Rename(tmpPath, path); err != nil {
+			return fmt.Errorf("rename config: %w", err)
+		}
 	}
 	return nil
 }

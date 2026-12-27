@@ -23,10 +23,11 @@ type Credentials struct {
 // A token of the form "env:NAME" is secret indirection: it is replaced by the
 // value of environment variable NAME, and it is an error if NAME is unset.
 func CredentialsFromProfileAndEnv(p *Profile) (Credentials, error) {
-	c := Credentials{
-		Token:   p.Token,
-		Sandbox: p.Sandbox,
-		BaseURL: p.BaseURL,
+	c := Credentials{}
+	if p != nil {
+		c.Token = p.Token
+		c.Sandbox = p.Sandbox
+		c.BaseURL = p.BaseURL
 	}
 
 	if v := os.Getenv("ZENODO_TOKEN"); v != "" {
@@ -46,11 +47,7 @@ func CredentialsFromProfileAndEnv(p *Profile) (Credentials, error) {
 	c.Token = token
 
 	if c.BaseURL == "" {
-		if c.Sandbox {
-			c.BaseURL = DefaultSandboxBaseURL
-		} else {
-			c.BaseURL = DefaultBaseURL
-		}
+		c.BaseURL = defaultBaseURL(c.Sandbox)
 	}
 
 	return c, nil
@@ -65,6 +62,9 @@ func resolveSecret(value string) (string, error) {
 		return value, nil
 	}
 	name := strings.TrimPrefix(value, prefix)
+	if name == "" {
+		return "", fmt.Errorf("token uses env indirection with an empty variable name")
+	}
 	resolved := os.Getenv(name)
 	if resolved == "" {
 		return "", fmt.Errorf("token references env var %q which is not set", name)
@@ -126,18 +126,18 @@ func ApplySandboxOverride(creds Credentials, sandbox bool) Credentials {
 }
 
 func fallbackCredentials(sandbox bool) Credentials {
+	return Credentials{BaseURL: defaultBaseURL(sandbox), Sandbox: sandbox}
+}
+
+func defaultBaseURL(sandbox bool) string {
 	if sandbox {
-		return Credentials{BaseURL: DefaultSandboxBaseURL, Sandbox: true}
+		return DefaultSandboxBaseURL
 	}
-	return Credentials{BaseURL: DefaultBaseURL}
+	return DefaultBaseURL
 }
 
 // ParseBool returns true for "1", "true", "yes" (case-insensitive).
 func ParseBool(s string) bool {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "1", "true", "yes":
-		return true
-	default:
-		return false
-	}
+	s = strings.Trim(s, " \t\n\v\f\r")
+	return s == "1" || strings.EqualFold(s, "true") || strings.EqualFold(s, "yes")
 }
