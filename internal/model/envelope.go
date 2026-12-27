@@ -17,6 +17,36 @@ const (
 	ErrResourceNotFound     = "RESOURCE_NOT_FOUND"
 )
 
+type ErrorSpec struct {
+	ExitCode  int
+	Category  string
+	Retryable bool
+}
+
+var errorSpecs = map[string]ErrorSpec{
+	ErrValidationFailed:     {ExitCode: 1, Category: "validation"},
+	ErrAuthRequired:         {ExitCode: 2, Category: "auth"},
+	ErrAuthFailed:           {ExitCode: 2, Category: "auth"},
+	ErrZenodoAPI:            {ExitCode: 3, Category: "api", Retryable: true},
+	ErrNetwork:              {ExitCode: 4, Category: "network", Retryable: true},
+	ErrPartialSuccess:       {ExitCode: 5, Category: "api"},
+	ErrReadOnlyViolation:    {ExitCode: 6, Category: "safety"},
+	ErrConfirmationRequired: {ExitCode: 6, Category: "safety"},
+	ErrFilesystem:           {ExitCode: 7, Category: "filesystem"},
+	ErrConfig:               {ExitCode: 8, Category: "config"},
+	ErrInterrupted:          {ExitCode: 130, Category: "interrupted"},
+	ErrResourceNotFound:     {ExitCode: 3, Category: "not_found"},
+}
+
+var unknownErrorSpec = ErrorSpec{ExitCode: 1}
+
+func LookupErrorSpec(code string) ErrorSpec {
+	if spec, ok := errorSpecs[code]; ok {
+		return spec
+	}
+	return unknownErrorSpec
+}
+
 type Envelope struct {
 	OK    bool       `json:"ok"`
 	Data  any        `json:"data,omitempty"`
@@ -41,8 +71,6 @@ type Meta struct {
 	Warnings      []string `json:"warnings,omitempty"`
 }
 
-// FullEnvelope is the --full rendering of Envelope: no omitempty, so every
-// field is always present in the output.
 type FullEnvelope struct {
 	OK    bool       `json:"ok"`
 	Data  any        `json:"data"`
@@ -59,10 +87,12 @@ type FullMeta struct {
 	Warnings      []string `json:"warnings"`
 }
 
+var emptyWarnings = []string{}
+
 func (m *Meta) Full() FullMeta {
 	warnings := m.Warnings
 	if warnings == nil {
-		warnings = []string{}
+		warnings = emptyWarnings
 	}
 	return FullMeta{
 		Command:       m.Command,
@@ -75,28 +105,7 @@ func (m *Meta) Full() FullMeta {
 }
 
 func ExitCode(code string) int {
-	switch code {
-	case ErrValidationFailed:
-		return 1
-	case ErrAuthRequired, ErrAuthFailed:
-		return 2
-	case ErrZenodoAPI, ErrResourceNotFound:
-		return 3
-	case ErrNetwork:
-		return 4
-	case ErrPartialSuccess:
-		return 5
-	case ErrReadOnlyViolation, ErrConfirmationRequired:
-		return 6
-	case ErrFilesystem:
-		return 7
-	case ErrConfig:
-		return 8
-	case ErrInterrupted:
-		return 130
-	default:
-		return 1
-	}
+	return LookupErrorSpec(code).ExitCode
 }
 
 type CommandError struct {

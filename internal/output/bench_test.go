@@ -2,6 +2,7 @@ package output
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -24,6 +25,31 @@ func BenchmarkRendererSuccessJSON(b *testing.B) {
 		"title":  "Benchmark Record",
 		"status": "published",
 	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		out.Reset()
+		if err := r.Success(meta, data, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRendererSuccessRawJSON(b *testing.B) {
+	var out, errBuf bytes.Buffer
+	r := Renderer{
+		Out:  &out,
+		Err:  &errBuf,
+		JSON: true,
+	}
+	meta := RuntimeMetaInput{
+		Command:   "api get",
+		Profile:   "default",
+		RequestID: "req-raw-bench",
+		StartedAt: time.Now(),
+	}
+	data := json.RawMessage(`{"id":"12345678","title":"Benchmark Record","files":[{"key":"data.csv","size":4096}],"status":"published"}`)
 
 	b.ReportAllocs()
 	b.ResetTimer()
