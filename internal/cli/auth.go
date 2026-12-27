@@ -98,8 +98,7 @@ var authStatusCmd = &cobra.Command{
 		r := newRenderer(app, cmd)
 		meta := metaInput(app, "auth.status")
 
-		cfgPath := resolveConfigPath(app.ConfigFile)
-		cfg, err := config.Load(cfgPath)
+		cfg, err := getInvocationConfigResolver(cmd.Context(), app).load()
 		if err != nil {
 			return r.Failure(meta, output.ErrorWithDetails(
 				model.ErrAuthRequired,
@@ -144,7 +143,7 @@ var authLogoutCmd = &cobra.Command{
 		meta := metaInput(app, "auth.logout")
 
 		cfgPath := resolveConfigPath(app.ConfigFile)
-		cfg, err := config.Load(cfgPath)
+		cfg, err := getInvocationConfigResolver(cmd.Context(), app).load()
 		if err != nil {
 			return r.Failure(meta, output.Errorf(model.ErrConfig, "loading config: %v", err))
 		}

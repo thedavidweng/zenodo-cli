@@ -138,14 +138,6 @@ func newClientFromCredentials(app *AppContext, creds config.Credentials) *zenodo
 	return client
 }
 
-func getClient(app *AppContext) (*zenodo.Client, error) {
-	creds, err := config.ResolveClientConfig(app.ConfigFile, app.Profile, app.Sandbox, true)
-	if err != nil {
-		return nil, err
-	}
-	return newClientFromCredentials(app, creds), nil
-}
-
 func requireAuth(r *output.Renderer, meta output.RuntimeMetaInput, client *zenodo.Client) error {
 	if client.Token == "" {
 		return r.Failure(meta, output.ErrorWithDetails(

@@ -72,9 +72,12 @@ use "records publish" to make it public.`,
 				if err != nil {
 					return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrFilesystem, "reading metadata file: %v", err))
 				}
-				if err := json.Unmarshal(data, &meta); err != nil {
+				if !json.Valid(data) {
+					var probe json.RawMessage
+					err := json.Unmarshal(data, &probe)
 					return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrValidationFailed, "parsing metadata JSON: %v", err))
 				}
+				meta = json.RawMessage(data)
 			} else {
 				if title == "" {
 					return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrValidationFailed, "title is required (use --title or --metadata)"))

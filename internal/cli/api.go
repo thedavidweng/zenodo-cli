@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -62,21 +63,34 @@ func mediaTypes(ctx *CmdContext) (accept, contentType string) {
 
 var draftPath = regexp.MustCompile(`^/api/records/[^/]+/draft/?$`)
 
-// looksLegacy reports whether body uses the legacy Zenodo metadata schema
-// (e.g. creators[].name, upload_type) rather than InvenioRDM's.
-func looksLegacy(body any) bool {
-	root, _ := body.(map[string]any)
-	meta, _ := root["metadata"].(map[string]any)
-	if _, ok := meta["upload_type"]; ok {
+// looksLegacyJSON reports whether raw uses the legacy Zenodo metadata schema
+// (creators[].name or upload_type) rather than InvenioRDM's.
+func looksLegacyJSON(raw []byte) bool {
+	var probe struct {
+		Metadata struct {
+			UploadType json.RawMessage `json:"upload_type"`
+			Creators   json.RawMessage `json:"creators"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return false
+	}
+	if len(probe.Metadata.UploadType) != 0 {
 		return true
 	}
-	creators, _ := meta["creators"].([]any)
-	for _, c := range creators {
-		m, _ := c.(map[string]any)
-		if _, hasName := m["name"]; hasName {
-			if _, rdm := m["person_or_org"]; !rdm {
-				return true
-			}
+	var creators []json.RawMessage
+	if err := json.Unmarshal(probe.Metadata.Creators, &creators); err != nil {
+		return false
+	}
+	for _, rawCreator := range creators {
+		var creator map[string]json.RawMessage
+		if err := json.Unmarshal(rawCreator, &creator); err != nil {
+			continue
+		}
+		_, hasName := creator["name"]
+		_, hasPersonOrOrg := creator["person_or_org"]
+		if hasName && !hasPersonOrOrg {
+			return true
 		}
 	}
 	return false
@@ -127,13 +141,18 @@ draft are rejected because they silently drop creators, license and more.`, meth
 			}
 
 			var body any
+			var raw []byte
 			if data != "" {
-				if err := json.Unmarshal([]byte(data), &body); err != nil {
+				raw = []byte(data)
+				if !json.Valid(raw) {
+					var probe json.RawMessage
+					err := json.Unmarshal(raw, &probe)
 					return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrValidationFailed, "invalid JSON data: %v", err))
 				}
+				body = json.RawMessage(raw)
 			}
 
-			if method == "PUT" && draftPath.MatchString(path) && contentType == "" && looksLegacy(body) {
+			if method == "PUT" && draftPath.MatchString(path) && contentType == "" && looksLegacyJSON(raw) {
 				return ctx.R.Failure(ctx.Meta, output.Errorf(model.ErrValidationFailed,
 					"body uses the legacy Zenodo schema, which the InvenioRDM draft endpoint would silently truncate (dropping creators, license, ...); GET with --accept %s and PUT with --content-type %s", rdmMediaType, rdmMediaType))
 			}
@@ -154,14 +173,23 @@ draft are rejected because they silently drop creators, license and more.`, meth
 
 func printJSON(ctx *CmdContext, v any) error {
 	w := ctx.Cmd.OutOrStdout()
-	if raw, ok := v.(json.RawMessage); ok && !ctx.App.Pretty {
+	if raw, ok := v.(json.RawMessage); ok {
 		if len(raw) == 0 {
 			raw = json.RawMessage("null")
 		}
-		if _, err := w.Write(raw); err != nil {
+		if !ctx.App.Pretty {
+			if _, err := w.Write(raw); err != nil {
+				return err
+			}
+			_, err := w.Write([]byte{'\n'})
 			return err
 		}
-		_, err := w.Write([]byte{'\n'})
+		var buf bytes.Buffer
+		if err := json.Indent(&buf, raw, "", "  "); err != nil {
+			return err
+		}
+		buf.WriteByte('\n')
+		_, err := w.Write(buf.Bytes())
 		return err
 	}
 	enc := json.NewEncoder(w)
