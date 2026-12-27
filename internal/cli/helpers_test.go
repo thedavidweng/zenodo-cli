@@ -136,7 +136,7 @@ func TestGetClientWithValidConfig(t *testing.T) {
 		Retries:    0,
 	}
 
-	client, err := getClient(app)
+	client, err := getClientForContext(t.Context(), app, true)
 	if err != nil {
 		t.Fatalf("getClient: %v", err)
 	}
@@ -153,7 +153,7 @@ func TestGetClientMissingConfig(t *testing.T) {
 		Retries:    0,
 	}
 
-	_, err := getClient(app)
+	_, err := getClientForContext(t.Context(), app, true)
 	if err == nil {
 		t.Error("expected error for missing config")
 	}
@@ -169,7 +169,7 @@ func TestGetClientMissingProfile(t *testing.T) {
 		Retries:    0,
 	}
 
-	_, err := getClient(app)
+	_, err := getClientForContext(t.Context(), app, true)
 	if err == nil {
 		t.Error("expected error for missing profile")
 	}
@@ -187,7 +187,7 @@ func TestGetClientWithSandboxOverride(t *testing.T) {
 		Retries:    0,
 	}
 
-	client, err := getClient(app)
+	client, err := getClientForContext(t.Context(), app, true)
 	if err != nil {
 		t.Fatalf("getClient: %v", err)
 	}
@@ -221,7 +221,7 @@ profiles:
 		Retries:    0,
 	}
 
-	client, err := getClient(app)
+	client, err := getClientForContext(t.Context(), app, true)
 	if err != nil {
 		t.Fatalf("getClient: %v", err)
 	}

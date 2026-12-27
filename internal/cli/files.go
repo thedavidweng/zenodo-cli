@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/spf13/cobra"
 
@@ -21,48 +22,42 @@ func runFileBatch(ctx context.Context, items []string, workers int, fn func(cont
 	batchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	sem := make(chan struct{}, workers)
+	if workers < 1 {
+		workers = 1
+	}
+	workerCount := min(workers, len(items))
+	errCh := make(chan error, 1)
+	var next atomic.Int64
 	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var firstErr error
 
-loop:
-	for _, item := range items {
-		if batchCtx.Err() != nil {
-			break
-		}
-		select {
-		case sem <- struct{}{}:
-			if batchCtx.Err() != nil {
-				<-sem
-				break loop
-			}
-		case <-batchCtx.Done():
-			break loop
-		}
-		wg.Add(1)
-		go func(item string) {
+	wg.Add(workerCount)
+	for range workerCount {
+		go func() {
 			defer wg.Done()
-			defer func() { <-sem }()
-			if err := fn(batchCtx, item); err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
+			for batchCtx.Err() == nil {
+				index := int(next.Add(1) - 1)
+				if index >= len(items) || batchCtx.Err() != nil {
+					return
 				}
-				mu.Unlock()
-				cancel()
+				if err := fn(batchCtx, items[index]); err != nil {
+					select {
+					case errCh <- err:
+					default:
+					}
+					cancel()
+					return
+				}
 			}
-		}(item)
+		}()
 	}
 	wg.Wait()
 
-	mu.Lock()
-	err := firstErr
-	mu.Unlock()
-	if err != nil {
+	select {
+	case err := <-errCh:
 		return err
+	default:
+		return ctx.Err()
 	}
-	return ctx.Err()
 }
 
 var filesUploadCmd = &cobra.Command{

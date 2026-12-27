@@ -6,6 +6,8 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 )
 
 // largeAPIPayload builds a >=1 MiB JSON document shaped like a Zenodo
@@ -68,6 +70,31 @@ func BenchmarkAPIGetLargePayloadRaw(b *testing.B) {
 			b.Fatal(err)
 		}
 		if _, err := io.Discard.Write(result); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkLooksLegacyJSON(b *testing.B) {
+	raw := []byte(`{"metadata":{"title":"Legacy shaped deposit","upload_type":"dataset","creators":[{"name":"Doe, Jane"},{"name":"Smith, John","person_or_org":{"type":"personal","family_name":"Smith","given_name":"John"}}]}}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if !looksLegacyJSON(raw) {
+			b.Fatal("expected legacy shape")
+		}
+	}
+}
+
+func BenchmarkPrintJSONPrettyRaw(b *testing.B) {
+	cmd := &cobra.Command{}
+	cmd.SetOut(io.Discard)
+	ctx := &CmdContext{App: &AppContext{Pretty: true}, Cmd: cmd}
+	raw := json.RawMessage(largeAPIPayload)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := printJSON(ctx, raw); err != nil {
 			b.Fatal(err)
 		}
 	}

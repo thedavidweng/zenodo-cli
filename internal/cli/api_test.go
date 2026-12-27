@@ -241,6 +241,23 @@ func TestPrintJSON(t *testing.T) {
 	}
 }
 
+func TestPrintJSONPrettyRawMessage(t *testing.T) {
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	app := &AppContext{Pretty: true}
+	ctx := &CmdContext{App: app, Cmd: cmd}
+
+	err := printJSON(ctx, json.RawMessage(`{"a":1,"b":{"c":2}}`))
+	if err != nil {
+		t.Fatalf("printJSON: %v", err)
+	}
+	want := "{\n  \"a\": 1,\n  \"b\": {\n    \"c\": 2\n  }\n}\n"
+	if out.String() != want {
+		t.Fatalf("pretty raw output = %q, want %q", out.String(), want)
+	}
+}
+
 func TestApiPutRejectsLegacyBodyOnDraft(t *testing.T) {
 	_, cfgPath := setupFakeZenodoTest(t)
 
@@ -271,21 +288,20 @@ func TestApiPutAllowsLegacyLookingBodyWithExplicitContentType(t *testing.T) {
 	}
 }
 
-func TestLooksLegacy(t *testing.T) {
+func TestLooksLegacyJSON(t *testing.T) {
 	cases := map[string]bool{
 		`{"metadata":{"upload_type":"dataset"}}`:                                true,
 		`{"metadata":{"creators":[{"name":"A"}]}}`:                              true,
 		`{"metadata":{"creators":[{"person_or_org":{"name":"A"}}]}}`:            false,
 		`{"metadata":{"title":"only title"}}`:                                   false,
 		`{"metadata":{"creators":[{"name":"A","person_or_org":{"name":"A"}}]}}`: false,
+		`{"metadata":{"upload_type":"dataset","creators":"bad"}}`:               true,
+		`{"metadata":{"creators":["bad",{"name":"A"}]}}`:                        true,
+		`{"metadata":{"creators":["bad",{"person_or_org":{"name":"A"}}]}}`:      false,
 	}
 	for in, want := range cases {
-		var v any
-		if err := json.Unmarshal([]byte(in), &v); err != nil {
-			t.Fatal(err)
-		}
-		if got := looksLegacy(v); got != want {
-			t.Errorf("looksLegacy(%s) = %v, want %v", in, got, want)
+		if got := looksLegacyJSON([]byte(in)); got != want {
+			t.Errorf("looksLegacyJSON(%s) = %v, want %v", in, got, want)
 		}
 	}
 }

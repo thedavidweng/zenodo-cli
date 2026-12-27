@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/spf13/cobra"
 
@@ -121,7 +122,7 @@ func doctorRun(ctx context.Context, app *AppContext) []doctorCheck {
 
 	creds = config.ApplySandboxOverride(creds, app.Sandbox)
 	client := newClientFromCredentials(app, creds)
-	_, err = client.ListRecords(ctx)
+	err = client.Do(ctx, http.MethodGet, "/api/user/records?size=1&page=1", nil, nil)
 	if err != nil {
 		checks = append(checks, doctorCheck{
 			Name:    "api",

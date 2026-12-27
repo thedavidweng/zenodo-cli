@@ -120,12 +120,17 @@ func Execute() error {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	doneCh := make(chan struct{})
 
 	go func() {
-		<-sigCh
-		cancel()
+		select {
+		case <-sigCh:
+			cancel()
+		case <-doneCh:
+			return
+		}
 
 		select {
 		case <-sigCh:
