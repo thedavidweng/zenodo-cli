@@ -83,14 +83,13 @@ func looksLegacyJSON(raw []byte) bool {
 		return false
 	}
 	for _, rawCreator := range creators {
-		var creator struct {
-			Name        json.RawMessage `json:"name"`
-			PersonOrOrg json.RawMessage `json:"person_or_org"`
-		}
+		var creator map[string]json.RawMessage
 		if err := json.Unmarshal(rawCreator, &creator); err != nil {
 			continue
 		}
-		if len(creator.Name) != 0 && len(creator.PersonOrOrg) == 0 {
+		_, hasName := creator["name"]
+		_, hasPersonOrOrg := creator["person_or_org"]
+		if hasName && !hasPersonOrOrg {
 			return true
 		}
 	}

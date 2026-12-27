@@ -298,6 +298,8 @@ func TestLooksLegacyJSON(t *testing.T) {
 		`{"metadata":{"upload_type":"dataset","creators":"bad"}}`:               true,
 		`{"metadata":{"creators":["bad",{"name":"A"}]}}`:                        true,
 		`{"metadata":{"creators":["bad",{"person_or_org":{"name":"A"}}]}}`:      false,
+		`{"metadata":{"creators":[{"name":"A","Person_Or_Org":{"name":"A"}}]}}`: true,
+		`{"metadata":{"creators":[{"Name":"A"}]}}`:                              false,
 	}
 	for in, want := range cases {
 		if got := looksLegacyJSON([]byte(in)); got != want {
