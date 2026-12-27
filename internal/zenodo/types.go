@@ -17,29 +17,61 @@ type Record struct {
 	Status    string         `json:"status"`
 }
 
-// idUnsetSentinel marks an ID field the decoder left untouched (null or
-// absent), which a plain string decode cannot distinguish from a real value.
-const idUnsetSentinel = "\x00id-unset\x00"
-
 // UnmarshalJSON custom unmarshaler to handle ID as both string and number.
-// The common case (a JSON string ID) decodes in a single pass directly into
-// the record; numeric, null or missing IDs fall back to a flexID decode.
 func (r *Record) UnmarshalJSON(data []byte) error {
-	type Alias Record
-	r.ID = idUnsetSentinel
-	if err := json.Unmarshal(data, (*Alias)(r)); err == nil && r.ID != idUnsetSentinel {
-		return nil
+	if hasLeadingStringID(data) {
+		type Alias Record
+		if err := json.Unmarshal(data, (*Alias)(r)); err == nil {
+			return nil
+		}
 	}
 	aux := struct {
-		ID flexID `json:"id"`
-		Alias
+		ID        flexID         `json:"id"`
+		Metadata  RecordMetadata `json:"metadata"`
+		Files     []RecordFile   `json:"files,omitempty"`
+		CreatedAt string         `json:"created"`
+		UpdatedAt string         `json:"updated"`
+		Status    string         `json:"status"`
 	}{ID: "<nil>"}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	*r = Record(aux.Alias)
 	r.ID = string(aux.ID)
+	r.Metadata = aux.Metadata
+	r.Files = aux.Files
+	r.CreatedAt = aux.CreatedAt
+	r.UpdatedAt = aux.UpdatedAt
+	r.Status = aux.Status
 	return nil
+}
+
+func skipJSONSpace(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func hasLeadingStringID(data []byte) bool {
+	i := skipJSONSpace(data, 0)
+	if i >= len(data) || data[i] != '{' {
+		return false
+	}
+	i = skipJSONSpace(data, i+1)
+	if i+3 >= len(data) || data[i] != '"' || data[i+1] != 'i' || data[i+2] != 'd' || data[i+3] != '"' {
+		return false
+	}
+	i = skipJSONSpace(data, i+4)
+	if i >= len(data) || data[i] != ':' {
+		return false
+	}
+	i = skipJSONSpace(data, i+1)
+	return i < len(data) && data[i] == '"'
 }
 
 // flexID decodes a record ID that arrives as either a JSON string or number
@@ -81,17 +113,23 @@ func (f *flexID) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
-func isJSONInt(raw json.RawMessage) bool {
-	for i, b := range raw {
-		if b >= '0' && b <= '9' {
-			continue
-		}
-		if b == '-' && i == 0 {
-			continue
-		}
+func isJSONInt(raw []byte) bool {
+	if len(raw) == 0 {
 		return false
 	}
-	return len(raw) > 0
+	start := 0
+	if raw[0] == '-' {
+		if len(raw) == 1 {
+			return false
+		}
+		start = 1
+	}
+	for _, b := range raw[start:] {
+		if b < '0' || b > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // RecordMetadata holds the descriptive metadata for a record.
